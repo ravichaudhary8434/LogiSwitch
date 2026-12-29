@@ -134,7 +134,7 @@ How the monitor's **input** gets switched depends on the monitor:
 | Samsung Smart Monitors (Tizen) | Remote-control key presses over your local network | Pair once, key presses in `screens.json` |
 | Anything else | You press the monitor's input button; LogiSwitch still turns the screen off and on | Nothing |
 
-**Set it up on each Mac:**
+**Set it up on each Mac** (the full step-by-step guide, with checks and tests, is in [docs/SCREENS-SETUP.md](docs/SCREENS-SETUP.md)):
 
 1. See your monitors and what LogiSwitch can do with them:
 
@@ -278,6 +278,7 @@ Project layout:
 Sources/main.swift   the whole app
 build.sh             builds and signs build/LogiSwitch.app (creates the signing certificate once)
 install.sh           builds, installs to ~/Applications, stores the pairing key, starts at login
+docs/SCREENS-SETUP.md  step-by-step monitor sharing setup
 uninstall.sh         removes the app, login item, pairing key, signing certificate, settings, logs and permission
 ```
 
