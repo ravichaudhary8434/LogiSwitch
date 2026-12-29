@@ -76,7 +76,7 @@ You need:
    ./install.sh
    ```
 
-   The first time, it creates a **code-signing certificate** for LogiSwitch on your Mac and asks you to **choose a password** for it (you type it twice: once, then again to confirm). Pick something you'll remember. You'll type it again on each update. This is what lets macOS remember LogiSwitch's permission across updates. See [Security and privacy](#7-security-and-privacy).
+   The first time, it creates a **code-signing certificate** for LogiSwitch on your Mac and asks you to **choose a password** for it: at least 12 characters, typed twice (once, then again to confirm). Pick something you'll remember, ideally saved in your password manager. You'll type it again on each update. This is what lets macOS remember LogiSwitch's permission across updates. See [Security and privacy](#7-security-and-privacy).
 
 2. At the end it prints a **pairing key**, a line like `New pairing key: 3f9c…`. You need it for the second Mac. Treat it like a password. It's also saved in your Keychain as "LogiSwitch pairing key".
 3. macOS shows **"LogiSwitch needs Input Monitoring"**. Click **Open Settings** and switch **LogiSwitch** on.
@@ -116,15 +116,16 @@ You should now see **⇄** in the menu bar. LogiSwitch starts by itself when you
 
 Your devices' own buttons still work normally. LogiSwitch only adds to them.
 
-**Updating:** in the LogiSwitch folder, run `git pull && ./install.sh` on each Mac. It always rebuilds from source and asks for your signing password. Permissions are kept.
+**Updating:** in the LogiSwitch folder, run `git pull && ./install.sh` on each Mac. It always rebuilds from source and asks for your signing password once. Permissions are kept, and the installer tells you so.
 
 ## 6. Troubleshooting
 
 | Problem | Fix |
 |---|---|
 | "LogiSwitch needs Input Monitoring" keeps appearing | System Settings → Privacy & Security → Input Monitoring: select LogiSwitch, remove it with **−**, then run `open ~/Applications/LogiSwitch.app` and allow it again. |
-| Forgot the signing password | Run `./uninstall.sh`, then `./install.sh` again (on the second Mac: `./install.sh --join`). You'll set a new password and grant the permissions again. |
-| No password prompt wanted | `LOGISWITCH_ADHOC=1 ./install.sh` skips the certificate, but then you must re-grant Input Monitoring after every update. |
+| Forgot the signing password | Delete only the signing keychain, then reinstall: `security delete-keychain ~/Library/Keychains/logiswitch-signing.keychain-db && ./install.sh`. You'll choose a new password and allow Input Monitoring once more. Your pairing key is kept, so the other Mac keeps working. (Don't use `uninstall.sh` for this: it also deletes the pairing key.) |
+| "The signing keychain has no usable certificate" | An earlier setup was interrupted. Run the `security delete-keychain …` command it prints, then `./install.sh` again. |
+| No password prompt wanted | `LOGISWITCH_ADHOC=1 ./install.sh` skips the certificate, but then you must allow Input Monitoring again after every update. |
 | ⌥ + ` does nothing | Check that ⇄ is in the menu bar. If not, run `open ~/Applications/LogiSwitch.app`. Another app may already use ⌥ + `. |
 | The mouse doesn't follow the keyboard | LogiSwitch must be running on **both** Macs, they must be on the **same network**, and both need **Local Network** allowed (System Settings → Privacy & Security → Local Network). Guest/office Wi-Fi and some VPNs block this. The shortcut still works. |
 | Log says "wrong pairing key" | The Macs have different keys. Run `./install.sh --join` on the second Mac again with the first Mac's key. |
@@ -158,10 +159,17 @@ LogiSwitch was written to need as little access as possible. Here is exactly wha
 - macOS may ask once whether LogiSwitch may use its Keychain item. Click **Always Allow**.
 
 **The signing certificate**
-- macOS ties permissions such as Input Monitoring to an app's code signature. Without a developer certificate, every rebuild looks like a new app and loses the permission. So `build.sh` creates a **self-signed certificate on your Mac** (it never leaves your Mac) and signs every build with it, and macOS keeps the permission across updates.
-- A certificate that anything could use would let other software sign itself as "LogiSwitch" and inherit the permission. So the certificate lives in **its own keychain** (`~/Library/Keychains/logiswitch-signing.keychain-db`), protected by the password you chose. It's unlocked only for the moment of signing, then locked again, and it also locks on sleep and after 5 minutes.
+- macOS ties permissions such as Input Monitoring to an app's code signature. Without a developer certificate, every rebuild looks like a new app and loses the permission. So `build.sh` creates a **self-signed certificate on your Mac** and signs every build with it, and macOS keeps the permission across updates. The certificate is made on your Mac and never uploaded anywhere. Like any keychain, its encrypted file is included in your backups (e.g. Time Machine).
+- The app is signed with Apple's **hardened runtime**, so other software can't load its own code into LogiSwitch to borrow its permission or its pairing key.
+- The certificate lives in **its own keychain** (`~/Library/Keychains/logiswitch-signing.keychain-db`), protected by your password (at least 12 characters). The private key can't be exported, and it is never written to disk unencrypted, not even temporarily.
+- The keychain is unlocked only for the signing step (well under a second) and locked again on every exit path, including Ctrl-C. It also locks on sleep and after 5 minutes. If setup is interrupted, it's undone automatically.
+- `install.sh` compares the new build's signature with the installed one. If they differ (first install, new certificate, or switching to/from `LOGISWITCH_ADHOC=1`), it clears the old Input Monitoring entry so macOS asks once, cleanly.
+- The certificate is valid for 10 years. After that, follow "Forgot the signing password" under Troubleshooting to make a new one.
 - `./uninstall.sh` deletes it.
-- To make a new key, delete the Keychain item ("LogiSwitch pairing key", in Keychain Access), then run `./install.sh` on one Mac and `./install.sh --join` on the other.
+
+**What this does *not* protect against**
+- Malware **already running under your user account** is out of scope, as for most apps you build yourself. Such software could edit the source or scripts before you build, show a fake password prompt, or use the certificate during the moment it's unlocked for signing. This design protects the certificate while it's stored on your Mac, and stops other software borrowing LogiSwitch's permission while it runs. It can't make a compromised account safe.
+- The scripts run without your shell startup files and call macOS's tools by their full system paths, so a modified shell setup or a fake `security` tool earlier in your `PATH` can't take over the build.
 
 **The code**
 - **No third-party code:** only Apple's system frameworks. No dependencies, no downloads at runtime, no update checks.
@@ -186,7 +194,7 @@ cd LogiSwitch
 ./uninstall.sh
 ```
 
-This removes the app, the login item, the pairing key, the signing certificate, settings, logs and the Input Monitoring entry. Then remove LogiSwitch from System Settings → Privacy & Security → **Input Monitoring** and **Local Network**.
+This removes the app, the login item, the pairing key, the signing certificate, settings, logs and the Input Monitoring entry. If LogiSwitch is listed under System Settings → Privacy & Security → **Local Network**, you can switch it off there too.
 
 ## 10. How it works
 
@@ -201,7 +209,7 @@ Project layout:
 Sources/main.swift   the whole app
 build.sh             builds and signs build/LogiSwitch.app (creates the signing certificate once)
 install.sh           builds, installs to ~/Applications, stores the pairing key, starts at login
-uninstall.sh         removes the app, login item, pairing key, settings and logs
+uninstall.sh         removes the app, login item, pairing key, signing certificate, settings, logs and permission
 ```
 
 **Known limitations:** USB receivers aren't supported. If a device wakes from sleep on one Mac while the other device is on the other Mac, the other device is brought over too (that's how the follow works).

@@ -144,7 +144,8 @@ let reportCallback: IOHIDReportCallback = { _, _, sender, _, reportID, report, l
 
 final class Switcher {
     let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-    var readyAt = Date.distantFuture  // set when startup has finished (see AppDelegate)
+    private var ready = false                    // set by markReady() once startup has finished
+    private var connectedAtStartup = Set<UInt64>()  // registry IDs; a reconnect gets a new ID
     var onArrival: ((Int) -> Void)?   // product ID of a Logitech device that just connected here
     private var busy = false          // one switch at a time (the run loop is pumped while waiting)
 
@@ -193,10 +194,22 @@ final class Switcher {
         Array(IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []).filter(supportsHIDPP)
     }
 
+    private func registryID(_ device: IOHIDDevice) -> UInt64 {
+        var id: UInt64 = 0
+        IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(device), &id)
+        return id
+    }
+
+    /// Called when startup has finished. Devices connected right now are not "arrivals", even
+    /// though the system reports them through the same callback, possibly much later.
+    func markReady() {
+        connectedAtStartup = Set((IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []).map(registryID))
+        ready = true
+    }
+
     private func deviceArrived(_ device: IOHIDDevice) {
-        // Devices already connected at launch are reported too, possibly late (startup can wait
-        // on a Keychain prompt). Only devices that connect after startup count as arrivals.
-        guard Date() >= readyAt, supportsHIDPP(device) else { return }
+        guard ready, supportsHIDPP(device) else { return }
+        if connectedAtStartup.remove(registryID(device)) != nil { return }  // was already connected
         log("\(name(device)) connected to this Mac")
         let pid = productID(device)
         DispatchQueue.main.async { self.onArrival?(pid) }
@@ -509,7 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if !IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) {
             log("Input Monitoring not granted")
-            if arguments.contains("--probe") { exit(1) }
+            if arguments.contains("--probe") { logQueue.sync {}; exit(1) }
             let alert = NSAlert()
             alert.messageText = "LogiSwitch needs Input Monitoring"
             alert.informativeText = """
@@ -554,8 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         setUpMenu()
         registerHotKey()
-        // Devices already connected are reported once the run loop starts; ignore those.
-        switcher.readyAt = Date().addingTimeInterval(3)
+        switcher.markReady()
     }
 
     func setUpMenu() {
