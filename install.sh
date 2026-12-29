@@ -1,17 +1,25 @@
 #!/bin/zsh
 # Copies LogiSwitch.app to ~/Applications, starts it at login, and launches it.
-# First Mac:   ./install.sh            (creates a pairing key and prints it)
-# Second Mac:  ./install.sh <key>      (same key, so the two Macs trust each other)
+# First Mac:   ./install.sh          (creates a random pairing key and shows it once)
+# Second Mac:  ./install.sh --join   (asks for that key; it is not echoed or saved in shell history)
 # Undo with ./uninstall.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [[ $# -ge 1 ]]; then
-  defaults write local.logiswitch pairKey -string "$1"
+NEW_KEY=""
+if [[ ${1:-} == "--join" ]]; then
+  read -rs "KEY?Pairing key from the other Mac: "; echo
+  if [[ ! $KEY =~ '^[0-9a-fA-F]{32,}$' ]]; then
+    echo "That does not look like a pairing key (32+ hex characters)." >&2; exit 1
+  fi
+  defaults write local.logiswitch pairKey -string "$KEY"
+  unset KEY
+elif [[ $# -ge 1 ]]; then
+  echo "Usage: ./install.sh [--join]" >&2; exit 1
 elif ! defaults read local.logiswitch pairKey >/dev/null 2>&1; then
-  defaults write local.logiswitch pairKey -string "$(openssl rand -hex 16)"
+  NEW_KEY=$(openssl rand -hex 16)
+  defaults write local.logiswitch pairKey -string "$NEW_KEY"
 fi
-PAIR_KEY=$(defaults read local.logiswitch pairKey)
 
 SRC=build/LogiSwitch.app
 [[ -d $SRC ]] || ./build.sh
@@ -20,7 +28,6 @@ mkdir -p ~/Applications ~/Library/LaunchAgents
 pkill -x LogiSwitch 2>/dev/null || true
 rm -rf ~/Applications/LogiSwitch.app
 cp -R "$SRC" ~/Applications/
-xattr -dr com.apple.quarantine ~/Applications/LogiSwitch.app 2>/dev/null || true
 
 PLIST=~/Library/LaunchAgents/local.logiswitch.plist
 cat > "$PLIST" <<EOF
@@ -41,5 +48,8 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo "Installed. LogiSwitch is starting (look for ⇄ in the menu bar)."
 echo "First run: allow it in Privacy & Security → Input Monitoring, then reopen it,"
 echo "and allow Local Network when macOS asks."
-echo
-echo "Pairing key (use it on the other Mac):  ./install.sh $PAIR_KEY"
+if [[ -n $NEW_KEY ]]; then
+  echo
+  echo "New pairing key: $NEW_KEY"
+  echo "On the other Mac run ./install.sh --join and paste it. Treat it like a password."
+fi

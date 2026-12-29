@@ -3,7 +3,7 @@
 // It speaks Logitech's HID++ 2.0 protocol over Bluetooth, locally, to the devices
 // connected to this Mac. No network, no internet, no Logitech software involved.
 //
-//   Shortcut ⌃⌥⌘S (or the ⇄ menu-bar item): for every connected Logitech device that
+//   Shortcut ⌥` (Option + backtick, or the ⇄ menu-bar item): for every connected Logitech device that
 //   supports CHANGE_HOST (feature 0x1814), read its current channel and send it to the
 //   other one of the pair (default: channel 1 <-> channel 2).
 //
@@ -14,8 +14,11 @@
 //   (Disconnects are not used as a signal: the keyboard also disconnects when it sleeps.)
 //
 // Permission: Input Monitoring (macOS requires it to open a mouse/keyboard device).
-// The app never reads keystrokes or mouse movement; it only listens for replies on
-// Logitech's vendor channel (usage page 0xFF43).
+// Devices are opened only for the fraction of a second a switch takes, then closed.
+// While open, every report that is not a HID++ reply (report ID 0x11) is dropped
+// unread, so key presses and mouse movement are never stored, logged or sent anywhere.
+//
+// CLI:  LogiSwitch.app/Contents/MacOS/LogiSwitch --probe   (list devices + channels, no switch)
 
 import AppKit
 import Carbon
@@ -37,7 +40,16 @@ let channelB = UInt8(max(1, min(3, UserDefaults.standard.object(forKey: "channel
 let logURL = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Logs/LogiSwitch.log")
 
+let maxLogBytes = 512 * 1024
+
 func log(_ message: String) {
+    if let size = (try? FileManager.default.attributesOfItem(atPath: logURL.path))?[.size] as? Int,
+       size > maxLogBytes {
+        let old = logURL.appendingPathExtension("old")
+        try? FileManager.default.removeItem(at: old)
+        try? FileManager.default.moveItem(at: logURL, to: old)
+    }
+    if CommandLine.arguments.contains("--probe") { print(message) }
     let line = "\(ISO8601DateFormatter().string(from: Date()))  \(message)\n"
     if let handle = try? FileHandle(forWritingTo: logURL) {
         handle.seekToEndOfFile()
@@ -52,6 +64,14 @@ func log(_ message: String) {
 
 var inbox: [(device: IOHIDDevice, bytes: [UInt8])] = []
 
+// Receives input reports only while a device is open for a switch (see withOpen).
+// Anything that is not a HID++ long report (ID 0x11) is dropped without being read.
+let reportCallback: IOHIDReportCallback = { _, _, sender, _, reportID, report, length in
+    guard reportID == 0x11, length >= 7, length <= 64, let sender = sender else { return }
+    let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
+    inbox.append((device, Array(UnsafeBufferPointer(start: report, count: length))))
+}
+
 final class Switcher {
     let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
     let startedAt = Date()
@@ -59,19 +79,29 @@ final class Switcher {
 
     init() {
         IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: logitechVendorID] as CFDictionary)
-        IOHIDManagerRegisterInputReportCallback(manager, { _, _, sender, _, _, report, length in
-            guard let sender = sender else { return }
-            let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
-            let bytes = Array(UnsafeBufferPointer(start: report, count: length))
-            if bytes.first == 0x11 { inbox.append((device, bytes)) }  // HID++ long reports only
-        }, nil)
         IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, _, _, device in
             let me = Unmanaged<Switcher>.fromOpaque(context!).takeUnretainedValue()
             me.deviceArrived(device)
         }, Unmanaged.passUnretained(self).toOpaque())
+        // The manager is scheduled (to hear about devices arriving) but never opened:
+        // devices are opened one at a time, briefly, in withOpen().
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
-        let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        log("HID manager open: \(result == kIOReturnSuccess ? "ok" : String(format: "0x%08x", result))")
+    }
+
+    /// Opens a device just long enough to run `body`, then closes it again.
+    private func withOpen<T>(_ device: IOHIDDevice, _ body: () -> T) -> T? {
+        guard IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else {
+            log("\(name(device)): could not open (Input Monitoring?)"); return nil
+        }
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
+        IOHIDDeviceRegisterInputReportCallback(device, buffer, 64, reportCallback, nil)
+        defer {
+            IOHIDDeviceRegisterInputReportCallback(device, buffer, 64, nil, nil)
+            IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+            inbox.removeAll()
+            buffer.deallocate()
+        }
+        return body()
     }
 
     private func productID(_ device: IOHIDDevice) -> Int {
@@ -94,10 +124,10 @@ final class Switcher {
     func follow(deviceArrivedElsewhere pid: Int) {
         let here = connectedDevices()
         if here.contains(where: { productID($0) == pid }) {
-            log(String(format: "device 0x%04x is also here, nothing to follow", pid)); return
+            log(String(format: "device 0x%04lx is also here, nothing to follow", pid)); return
         }
         if here.isEmpty { return }
-        log(String(format: "device 0x%04x moved to the other Mac, following", pid))
+        log(String(format: "device 0x%04lx moved to the other Mac, following", pid))
         switchToOtherMac(here)
     }
 
@@ -137,30 +167,35 @@ final class Switcher {
 
     /// Returns a short summary for the menu, e.g. "Mouse → 1, Keyboard → 1".
     @discardableResult
-    func switchToOtherMac(_ only: [IOHIDDevice]? = nil) -> String {
+    func switchToOtherMac(_ only: [IOHIDDevice]? = nil, dryRun: Bool = false) -> String {
         let devices = only ?? connectedDevices()
         var plan: [(device: IOHIDDevice, feature: UInt8, target: UInt8)] = []
 
         // 1. Ask every device first: switching the mouse can drop the link for the others.
         for device in devices {
-            IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
-            guard let featureReply = request(device, feature: 0x00, function: 0, params: featureChangeHost),
-                  featureReply[4] != 0 else {
-                log("\(name(device)): no CHANGE_HOST support, skipped"); continue
+            let step: (UInt8, UInt8)?? = withOpen(device) {
+                guard let featureReply = request(device, feature: 0x00, function: 0, params: featureChangeHost),
+                      featureReply[4] != 0 else {
+                    log("\(name(device)): no CHANGE_HOST support, skipped"); return nil
+                }
+                let feature = featureReply[4]
+                guard let hostInfo = request(device, feature: feature, function: 0),
+                      hostInfo[4] > 0, hostInfo[5] < hostInfo[4] else {
+                    log("\(name(device)): could not read current channel, skipped"); return nil
+                }
+                let current = hostInfo[5]
+                let target = current == channelA ? channelB : channelA
+                log("\(name(device)): channel \(Int(current) + 1) -> \(Int(target) + 1)")
+                return (feature, target)
             }
-            let feature = featureReply[4]
-            guard let hostInfo = request(device, feature: feature, function: 0) else {
-                log("\(name(device)): could not read current channel, skipped"); continue
-            }
-            let current = hostInfo[5]
-            let target = current == channelA ? channelB : channelA
-            log("\(name(device)): channel \(current + 1) -> \(target + 1)")
-            plan.append((device, feature, target))
+            if let (feature, target) = step ?? nil { plan.append((device, feature, target)) }
         }
+
+        if dryRun { return "probe only, nothing switched" }
 
         // 2. Then switch them all. The device leaves right away, so no reply is expected.
         for step in plan {
-            _ = send(step.device, feature: step.feature, function: 1, params: [step.target])
+            _ = withOpen(step.device) { send(step.device, feature: step.feature, function: 1, params: [step.target]) }
         }
 
         let summary = plan.isEmpty ? "No device found to switch"
@@ -179,7 +214,8 @@ final class Link {
     var onDeviceArrived: ((Int) -> Void)?
     private var fd: Int32 = -1
     private var source: DispatchSourceRead?
-    private var seen = Set<String>()
+    private var seen: [String: Date] = [:]   // accepted messages, kept 60 s to reject replays
+    private var lastRejectLog = Date.distantPast
 
     init(pairKey: String) {
         key = SymmetricKey(data: Data(pairKey.utf8))
@@ -207,6 +243,19 @@ final class Link {
         HMAC<SHA256>.authenticationCode(for: Data(body.utf8), using: key).map { String(format: "%02x", $0) }.joined()
     }
 
+    private func isValid(_ body: String, signature hex: String) -> Bool {
+        guard hex.count == 64 else { return false }
+        var bytes: [UInt8] = []
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = hex.index(index, offsetBy: 2)
+            guard let byte = UInt8(hex[index..<next], radix: 16) else { return false }
+            bytes.append(byte); index = next
+        }
+        // Constant-time comparison (CryptoKit)
+        return HMAC<SHA256>.isValidAuthenticationCode(bytes, authenticating: Data(body.utf8), using: key)
+    }
+
     func announce(deviceArrived pid: Int) {
         let body = "LGSW1|\(instance)|\(pid)|\(Int(Date().timeIntervalSince1970))"
         let message = Array((body + "|" + sign(body)).utf8)
@@ -222,7 +271,7 @@ final class Link {
                 }
             }
         }
-        log(String(format: "announced device 0x%04x on %d interface(s)", pid, targets.count))
+        log(String(format: "announced device 0x%04lx on %d interface(s)", pid, targets.count))
     }
 
     private func receive() {
@@ -231,11 +280,19 @@ final class Link {
         guard n > 0, let text = String(bytes: buffer[0..<n], encoding: .utf8) else { return }
         let parts = text.split(separator: "|").map(String.init)
         guard parts.count == 5, parts[0] == "LGSW1", parts[1] != instance,
-              let pid = Int(parts[2]), let time = Int(parts[3]) else { return }
+              let pid = Int(parts[2]), (0...0xFFFF).contains(pid), let time = Int(parts[3]) else { return }
         let body = parts[0...3].joined(separator: "|")
-        guard sign(body) == parts[4] else { log("ignored message with wrong pairing key"); return }
-        guard abs(Int(Date().timeIntervalSince1970) - time) < 30, !seen.contains(body) else { return }
-        seen.insert(body)
+        guard isValid(body, signature: parts[4]) else {
+            // Logged at most once a minute, so junk traffic cannot fill the disk.
+            if Date().timeIntervalSince(lastRejectLog) > 60 {
+                log("ignored message(s) with wrong pairing key"); lastRejectLog = Date()
+            }
+            return
+        }
+        let now = Date()
+        seen = seen.filter { now.timeIntervalSince($0.value) < 60 }
+        guard abs(Int(now.timeIntervalSince1970) - time) < 30, seen[body] == nil else { return }
+        seen[body] = now
         onDeviceArrived?(pid)
     }
 
@@ -300,7 +357,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         switcher = Switcher()
-        if let pairKey = UserDefaults.standard.string(forKey: "pairKey"), pairKey.count >= 16 {
+        if CommandLine.arguments.contains("--probe") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                self.switcher.switchToOtherMac(dryRun: true)
+                exit(0)
+            }
+            return
+        }
+        if let pairKey = UserDefaults.standard.string(forKey: "pairKey"),
+           pairKey.count >= 32, pairKey.allSatisfy(\.isHexDigit) {
             let link = Link(pairKey: pairKey)
             switcher.onArrival = { [weak self] pid in
                 if self?.syncEnabled == true { link.announce(deviceArrived: pid) }
@@ -312,7 +377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.link = link
         } else {
-            log("No pairing key set: sync is off (run install.sh)")
+            log("No valid pairing key (32+ hex characters): sync is off (run install.sh)")
         }
         setUpMenu()
         registerHotKey()
@@ -321,11 +386,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func setUpMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "⇄"
-        statusItem.button?.toolTip = "LogiSwitch: ⌃⌥⌘S moves mouse + keyboard to the other Mac"
+        statusItem.button?.toolTip = "LogiSwitch: ⌥` moves mouse + keyboard to the other Mac"
 
         let menu = NSMenu()
-        let switchItem = NSMenuItem(title: "Switch to Other Mac", action: #selector(switchNow), keyEquivalent: "s")
-        switchItem.keyEquivalentModifierMask = [.control, .option, .command]
+        let switchItem = NSMenuItem(title: "Switch to Other Mac", action: #selector(switchNow), keyEquivalent: "`")
+        switchItem.keyEquivalentModifierMask = [.option]
         switchItem.target = self
         menu.addItem(switchItem)
         menu.addItem(lastResultItem)
@@ -349,9 +414,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }, 1, &eventType, nil, nil)
 
         let hotKeyID = EventHotKeyID(signature: OSType(0x4C475357), id: 1)  // 'LGSW'
-        let status = RegisterEventHotKey(UInt32(kVK_ANSI_S), UInt32(controlKey | optionKey | cmdKey),
+        let status = RegisterEventHotKey(UInt32(kVK_ANSI_Grave), UInt32(optionKey),
                                          hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
-        log(status == noErr ? "Shortcut ⌃⌥⌘S registered" : "Shortcut registration failed: \(status)")
+        log(status == noErr ? "Shortcut ⌥` registered" : "Shortcut registration failed: \(status)")
     }
 
     @objc func switchNow() {
