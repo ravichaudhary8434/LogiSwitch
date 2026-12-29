@@ -21,7 +21,7 @@
 //
 // Command line (used by install.sh; none of these need Input Monitoring except --probe):
 //   --probe     list devices and their channels, switch nothing
-//   --has-key   exit 0 if a pairing key is stored (moves an old key from defaults to Keychain)
+//   --has-key   exit 0 if a pairing key is stored (moves a key stored by older versions)
 //   --new-key   create, store and print a new pairing key
 //   --set-key   read a pairing key from stdin and store it
 
@@ -78,11 +78,23 @@ func log(_ message: String) {
     }
 }
 
-// MARK: - Pairing key (Keychain)
+// MARK: - Pairing key (private file)
+//
+// Stored in ~/Library/Application Support/LogiSwitch/pairing-key, readable only by your user
+// (folder 0700, file 0600). A file, not the Keychain: Keychain items are tied to the exact app
+// build, so every update brought back a login-password dialog. The key only authenticates
+// switch messages; the worst anyone who reads it can do is make your devices switch Macs.
 
 enum PairKey {
-    static let service = "local.logiswitch"
+    static let service = "local.logiswitch"   // legacy Keychain location (migrated, see below)
     static let account = "pairKey"
+
+    static var home: URL {
+        if let path = ProcessInfo.processInfo.environment["HOME"], !path.isEmpty { return URL(fileURLWithPath: path) }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+    static var directory: URL { home.appendingPathComponent("Library/Application Support/LogiSwitch") }
+    static var file: URL { directory.appendingPathComponent("pairing-key") }
 
     /// Lower-case hex, at least 128 bits. Case is normalised so a re-typed key still matches.
     static func normalized(_ raw: String) -> String? {
@@ -90,29 +102,28 @@ enum PairKey {
         return isLowerHex(Substring(key), count: 32...128) ? key : nil
     }
 
-    private static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account]
-    }
-
     static func load() -> String? {
-        var request = query
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data, let text = String(data: data, encoding: .utf8) else { return nil }
+        guard let data = try? Data(contentsOf: file), let text = String(data: data, encoding: .utf8) else { return nil }
         return normalized(text)
     }
 
     @discardableResult
     static func save(_ key: String) -> Bool {
-        SecItemDelete(query as CFDictionary)
-        var item = query
-        item[kSecValueData as String] = Data(key.utf8)
-        item[kSecAttrLabel as String] = "LogiSwitch pairing key"
-        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        let files = FileManager.default
+        do {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o700])
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            // Write a private temp file, then rename it into place (atomic).
+            let temp = directory.appendingPathComponent(".pairing-key.\(getpid())")
+            try? files.removeItem(at: temp)
+            guard files.createFile(atPath: temp.path, contents: Data((key + "\n").utf8),
+                                   attributes: [.posixPermissions: 0o600]) else { return false }
+            guard rename(temp.path, file.path) == 0 else { try? files.removeItem(at: temp); return false }
+            return true
+        } catch {
+            return false
+        }
     }
 
     static func generate() -> String? {
@@ -121,12 +132,25 @@ enum PairKey {
         return hex(bytes)
     }
 
-    /// Earlier versions kept the key in user defaults; move it into the Keychain.
-    static func migrateFromDefaults() {
+    /// Earlier versions kept the key in user defaults, then in the login Keychain. Move it into
+    /// the file. Reading the Keychain item may show one last Keychain dialog.
+    static func migrate() {
+        guard load() == nil else { return }
         let defaults = UserDefaults.standard
-        guard let old = defaults.string(forKey: "pairKey") else { return }
-        if load() == nil, let key = normalized(old) { save(key) }
-        if load() != nil { defaults.removeObject(forKey: "pairKey") }
+        if let old = defaults.string(forKey: "pairKey"), let key = normalized(old), save(key) {
+            defaults.removeObject(forKey: "pairKey"); return
+        }
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: account,
+                                    kSecReturnData as String: true,
+                                    kSecMatchLimit as String: kSecMatchLimitOne]
+        var result: CFTypeRef?
+        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data, let text = String(data: data, encoding: .utf8),
+           let key = normalized(text), save(key) {
+            log("Moved the pairing key from the Keychain to \(file.path)")
+        }
     }
 }
 
@@ -160,18 +184,35 @@ final class Switcher {
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
     }
 
-    /// Opens a device just long enough to run `body`, then closes it again.
-    private func withOpen<T>(_ device: IOHIDDevice, _ body: () -> T) -> T? {
+    // Report buffers handed to IOKit are never freed: macOS can still write a report into a
+    // buffer after the callback is unregistered (e.g. as a device leaves for another Mac),
+    // which corrupted memory when the buffer had been freed. One 64-byte buffer per device
+    // connection, reused across switches.
+    private var reportBuffers: [UInt64: UnsafeMutablePointer<UInt8>] = [:]
+
+    private func reportBuffer(for device: IOHIDDevice) -> UnsafeMutablePointer<UInt8> {
+        let id = registryID(device)
+        if let buffer = reportBuffers[id] { return buffer }
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
+        reportBuffers[id] = buffer
+        return buffer
+    }
+
+    /// Opens a device just long enough to run `body`, then closes it again. With
+    /// `listen: false` no report callback is registered (used for the switch command itself:
+    /// the device leaves at once and no reply is needed).
+    private func withOpen<T>(_ device: IOHIDDevice, listen: Bool = true, _ body: () -> T) -> T? {
         guard IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else {
             log("\(name(device)): could not open (Input Monitoring?)"); return nil
         }
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
-        IOHIDDeviceRegisterInputReportCallback(device, buffer, 64, reportCallback, nil)
+        let buffer = listen ? reportBuffer(for: device) : nil
+        if let buffer = buffer {
+            IOHIDDeviceRegisterInputReportCallback(device, buffer, 64, reportCallback, nil)
+        }
         defer {
-            IOHIDDeviceRegisterInputReportCallback(device, buffer, 64, nil, nil)
+            if let buffer = buffer { IOHIDDeviceRegisterInputReportCallback(device, buffer, 64, nil, nil) }
             IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
             inbox.removeAll()
-            buffer.deallocate()
         }
         return body()
     }
@@ -289,7 +330,7 @@ final class Switcher {
 
         // 2. Then switch them all. The device leaves right away, so no reply is expected.
         for step in plan {
-            _ = withOpen(step.device) { send(step.device, feature: step.feature, function: 1, params: [step.target]) }
+            _ = withOpen(step.device, listen: false) { send(step.device, feature: step.feature, function: 1, params: [step.target]) }
         }
 
         let summary = plan.isEmpty ? "No device found to switch"
@@ -480,12 +521,12 @@ final class Link {
 // MARK: - Command-line modes (used by install.sh)
 
 if arguments.contains("--has-key") {
-    PairKey.migrateFromDefaults()
+    PairKey.migrate()
     exit(PairKey.load() == nil ? 1 : 0)
 }
 if arguments.contains("--new-key") {
     guard let key = PairKey.generate(), PairKey.save(key) else {
-        FileHandle.standardError.write("Could not store the key in the Keychain.\n".data(using: .utf8)!); exit(1)
+        FileHandle.standardError.write("Could not save the pairing key.\n".data(using: .utf8)!); exit(1)
     }
     print(key)
     exit(0)
@@ -496,7 +537,7 @@ if arguments.contains("--set-key") {
         exit(1)
     }
     guard PairKey.save(key) else {
-        FileHandle.standardError.write("Could not store the key in the Keychain.\n".data(using: .utf8)!); exit(1)
+        FileHandle.standardError.write("Could not save the pairing key.\n".data(using: .utf8)!); exit(1)
     }
     exit(0)
 }
@@ -551,7 +592,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        PairKey.migrateFromDefaults()
+        PairKey.migrate()
         if let pairKey = PairKey.load(), let link = Link(pairKey: pairKey) {
             switcher.onArrival = { [weak self] pid in
                 if self?.syncEnabled == true { link.announce(deviceArrived: pid) }
@@ -563,7 +604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.link = link
         } else {
-            log("Sync is off: no pairing key in the Keychain (run install.sh) or the network is unavailable")
+            log("Sync is off: no pairing key (run install.sh) or the network is unavailable")
         }
         setUpMenu()
         registerHotKey()

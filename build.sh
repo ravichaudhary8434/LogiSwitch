@@ -93,9 +93,10 @@ create_signing_identity() {
   echo "One-time setup: creating a code-signing certificate for LogiSwitch on this Mac."
   echo "Choose a password to protect it."
   echo "You'll type it again whenever you update LogiSwitch."
+  # Asked twice here (to catch typos you can't see); later updates ask once.
   local pw="" pw2="" try matched=0
   for try in 1 2 3; do
-    IFS= read -rs "pw?New signing password: "; echo
+    IFS= read -rs "pw?New signing password (hidden as you type): "; echo
     IFS= read -rs "pw2?Type it again: "; echo
     if [[ $pw == "$pw2" ]]; then matched=1; break; fi
     echo "They didn't match."

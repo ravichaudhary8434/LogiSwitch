@@ -8,6 +8,7 @@ rm -f "$PLIST"
 pkill -x LogiSwitch 2>/dev/null
 rm -rf ~/Applications/LogiSwitch.app
 security delete-generic-password -s local.logiswitch -a pairKey >/dev/null 2>&1
+rm -rf ~/Library/Application\ Support/LogiSwitch
 security delete-keychain ~/Library/Keychains/logiswitch-signing.keychain-db 2>/dev/null
 defaults delete local.logiswitch 2>/dev/null
 rm -f ~/Library/Logs/LogiSwitch.log ~/Library/Logs/LogiSwitch.log.old

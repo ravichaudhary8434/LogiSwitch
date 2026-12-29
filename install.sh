@@ -41,7 +41,8 @@ pkill -x LogiSwitch 2>/dev/null || true
 rm -rf "$APP"
 cp -R build/LogiSwitch.app ~/Applications/
 
-# Pairing key: kept in your login Keychain. It is handed to the app on stdin, never as an argument.
+# Pairing key: kept in a private file (~/Library/Application Support/LogiSwitch/pairing-key).
+# It is handed to the app on stdin, never as an argument.
 NEW_KEY=""
 if [[ ${1:-} == "--join" ]]; then
   IFS= read -rs "KEY?Pairing key from the other Mac: "; echo
@@ -82,5 +83,5 @@ if [[ -n $NEW_KEY ]]; then
   echo
   echo "New pairing key: $NEW_KEY"
   echo "On the other Mac run ./install.sh --join and paste it. Treat it like a password."
-  echo "(Stored in your Keychain as \"LogiSwitch pairing key\" if you need it again.)"
+  echo "(Saved in ~/Library/Application Support/LogiSwitch/pairing-key if you need it again.)"
 fi
