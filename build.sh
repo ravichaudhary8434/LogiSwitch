@@ -1,7 +1,46 @@
 #!/bin/zsh
-# Builds LogiSwitch.app (Apple Silicon + Intel) into ./build
+# Builds LogiSwitch.app (Apple Silicon + Intel) into ./build and signs it.
+#
+# Signing: the first build creates a self-signed certificate on this Mac, kept in its own
+# keychain (~/Library/Keychains/logiswitch-signing.keychain-db) protected by a password you
+# choose. Every build is signed with it, so macOS sees updates as the same app and keeps the
+# Input Monitoring permission. The keychain is unlocked only while signing and locked right
+# after (and on sleep / after 5 minutes), so other software can't use the certificate to pass
+# itself off as LogiSwitch and inherit that permission.
+#
+#   LOGISWITCH_ADHOC=1 ./build.sh   sign ad hoc instead (no password; re-grant Input Monitoring
+#                                   after every build)
 set -euo pipefail
 cd "$(dirname "$0")"
+
+SIGN_KC=~/Library/Keychains/logiswitch-signing.keychain-db
+SIGN_ID="LogiSwitch Local Signing"
+OPENSSL=/usr/bin/openssl   # macOS's own LibreSSL: its .p12 format is what `security import` reads
+
+create_signing_identity() {
+  echo
+  echo "One-time setup: creating a code-signing certificate for LogiSwitch on this Mac."
+  echo "Choose a password to protect it. You'll type it again whenever you update LogiSwitch."
+  local tmp; tmp=$(mktemp -d)
+  trap "rm -rf '$tmp'" EXIT
+  local p12pass; p12pass=$($OPENSSL rand -hex 16)   # protects only the temporary .p12 file
+  printf '%s\n' '[req]' 'distinguished_name=dn' 'prompt=no' 'x509_extensions=ext' \
+    '[dn]' "CN=$SIGN_ID" \
+    '[ext]' 'basicConstraints=critical,CA:false' 'keyUsage=critical,digitalSignature' \
+    'extendedKeyUsage=critical,codeSigning' > "$tmp/cert.cnf"
+  $OPENSSL req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$tmp/cert.cnf" \
+    -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null
+  $OPENSSL pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$SIGN_ID" \
+    -out "$tmp/id.p12" -passout "pass:$p12pass"
+  security create-keychain "$SIGN_KC"                     # asks for the new password twice
+  security set-keychain-settings -l -u -t 300 "$SIGN_KC"  # lock on sleep and after 5 minutes
+  security import "$tmp/id.p12" -k "$SIGN_KC" -P "$p12pass" -T /usr/bin/codesign >/dev/null
+  echo "Enter the same password once more, to let codesign use the certificate:"
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s "$SIGN_KC" >/dev/null
+  rm -rf "$tmp"
+  trap - EXIT
+  touch build/.new-signing-identity   # tells install.sh to clear the old permission once
+}
 
 APP=build/LogiSwitch.app
 rm -rf build && mkdir -p "$APP/Contents/MacOS"
@@ -31,5 +70,17 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --sign - "$APP"
+if [[ ${LOGISWITCH_ADHOC:-} == 1 ]]; then
+  codesign --force --sign - "$APP"
+else
+  if [[ ! -f $SIGN_KC ]]; then
+    create_signing_identity          # leaves the new keychain unlocked
+  else
+    echo "Password for the LogiSwitch signing keychain:"
+    security unlock-keychain "$SIGN_KC"
+  fi
+  trap 'security lock-keychain "$SIGN_KC" 2>/dev/null' EXIT
+  codesign --force --keychain "$SIGN_KC" --sign "$SIGN_ID" "$APP"
+  security lock-keychain "$SIGN_KC"
+fi
 echo "Built $PWD/$APP"

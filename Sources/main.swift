@@ -531,6 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if arguments.contains("--probe") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 self.switcher.switchToOtherMac(dryRun: true)
+                logQueue.sync {}  // write pending log lines before exiting
                 exit(0)
             }
             return

@@ -14,6 +14,13 @@ fi
 
 ./build.sh
 
+# First build with a new signing certificate: clear the permission granted to older builds,
+# so macOS asks once, cleanly, for the signed app. Later updates keep the permission.
+if [[ -f build/.new-signing-identity ]]; then
+  tccutil reset ListenEvent local.logiswitch >/dev/null 2>&1 || true
+  rm -f build/.new-signing-identity
+fi
+
 APP=~/Applications/LogiSwitch.app
 BIN=$APP/Contents/MacOS/LogiSwitch
 mkdir -p ~/Applications ~/Library/LaunchAgents
