@@ -37,6 +37,9 @@ if [[ -z $NEW_IDENTITY || $NEW_IDENTITY != "$OLD_IDENTITY" ]]; then
 fi
 
 mkdir -p ~/Applications ~/Library/LaunchAgents
+# Stopping LogiSwitch with pkill skips its normal quit in older versions, so first turn back on
+# any screen it turned off (the new build reads the same saved state).
+build/LogiSwitch.app/Contents/MacOS/LogiSwitch --screens-on >/dev/null 2>&1 || true
 pkill -x LogiSwitch 2>/dev/null || true
 rm -rf "$APP"
 cp -R build/LogiSwitch.app ~/Applications/

@@ -112,7 +112,8 @@ The user needs the monitor's remote in hand: **Allow** must be selected on the m
 ~/Applications/LogiSwitch.app/Contents/MacOS/LogiSwitch --pair-samsung <monitor's IP address>
 ```
 
-- **Expected:** `Paired. Saved to …/samsung-<address>.json` and `If its address changes, LogiSwitch will find it again…`.
+- **Expected:** `Paired. Saved to …/samsung-<address>.json`, the monitor's certificate fingerprint, and `If its address changes, LogiSwitch will find it again…`.
+- Pair on your own trusted network: LogiSwitch trusts the certificate it sees now and refuses any other one later.
 - **"Pairing failed":** check the address and that the monitor is on, and that this Mac is on the same network. Then run it again and press Allow faster.
 - Each Mac pairs separately. Pairing one Mac doesn't pair the other.
 
@@ -178,5 +179,5 @@ If a Samsung opens the wrong thing, a menu was probably open or the monitor had 
 
 ## If something goes wrong
 
-- Turn every screen back on: **⇄ → Turn All Screens Back On Here**, or `LS --screens-on`.
-- Turn the feature off: delete `screens.json` and restart LogiSwitch (step 4).
+- Turn every screen back on: **⇄ → Turn All Screens Back On Here**, or `LS --screens-on`. Over SSH: `launchctl asuser $(id -u) LS --screens-on`, with `LS` spelled out in full.
+- Turn the feature off: **first** turn every screen back on (above), then delete `screens.json` and restart LogiSwitch (step 4).

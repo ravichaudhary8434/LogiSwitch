@@ -684,9 +684,30 @@ enum DDC {
     }
 }
 
+/// The IPv4 networks this Mac is directly connected to (network, mask), loopback excluded.
+func localSubnets() -> [(network: UInt32, mask: UInt32)] {
+    var result: [(network: UInt32, mask: UInt32)] = []
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0 else { return [] }
+    defer { freeifaddrs(list) }
+    var cursor = list
+    while let ifa = cursor?.pointee {
+        cursor = ifa.ifa_next
+        let flags = Int32(ifa.ifa_flags)
+        guard let address = ifa.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET), let netmask = ifa.ifa_netmask,
+              flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0,
+              flags & IFF_POINTOPOINT == 0 else { continue }  // VPN tunnels can claim wide ranges
+        let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+        let mask = netmask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+        if mask != 0 { result.append((ip & mask, mask)) }
+    }
+    return result
+}
+
 /// A Samsung Smart Monitor's network remote control (Tizen, wss://<host>:8002).
 final class SamsungRemote: NSObject, URLSessionDelegate {
     let host: String
+    var searching = false                  // trying a device found by search: a wrong certificate is expected
     private let pinned: String?           // SHA-256 of the monitor's certificate, from pairing
     private(set) var certificate: String?  // fingerprint seen on this connection
 
@@ -744,31 +765,60 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
         }
     }
 
-    /// The device ID a Samsung TV or monitor reports on its info page (http://<host>:8001/api/v2/).
-    static func deviceID(at host: String) -> String? {
-        guard validHost(host), let url = URL(string: "http://\(host):8001/api/v2/") else { return nil }
+    /// Network settings for talking to the monitor: direct (never through a system proxy, which
+    /// could be outside the local network) and with a hard time limit.
+    static func directConfiguration(timeout: TimeInterval, lifetime: TimeInterval) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 2
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
-        let done = DispatchSemaphore(value: 0)
-        var id: String?
-        session.dataTask(with: url) { data, _, _ in
-            if let data = data, data.count < 65_536,
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let value = object["id"] as? String ?? (object["device"] as? [String: Any])?["id"] as? String,
-               validDeviceID(value) { id = value }
-            done.signal()
-        }.resume()
-        _ = done.wait(timeout: .now() + 3)
-        return id
+        configuration.connectionProxyDictionary = [:]
+        configuration.timeoutIntervalForRequest = timeout    // idle time
+        configuration.timeoutIntervalForResource = lifetime  // whole connection
+        return configuration
     }
 
-    /// Finds the monitor with this device ID on the local network: asks who is there with an
-    /// SSDP search (UDP multicast to 239.255.255.250:1900), then checks each answer's info page.
-    static func find(deviceID: String) -> String? {
+    /// Reads a small info page: no redirects, at most 64 KB, at most 3 seconds.
+    private final class InfoPage: NSObject, URLSessionDataDelegate {
+        private let lock = NSLock()
+        private var body = Data()
+        let done = DispatchSemaphore(value: 0)
+        var data: Data { lock.lock(); defer { lock.unlock() }; return body }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock(); body.append(data); let tooBig = body.count > 65_536; lock.unlock()
+            if tooBig { dataTask.cancel() }
+        }
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if error != nil { lock.lock(); body = Data(); lock.unlock() }
+            done.signal()
+        }
+    }
+
+    /// The device ID a Samsung TV or monitor reports on its info page (http://<host>:8001/api/v2/).
+    /// Plain HTTP, so it is only a hint: the pinned certificate is what proves it's the monitor.
+    static func deviceID(at host: String) -> String? {
+        guard validHost(host), let url = URL(string: "http://\(host):8001/api/v2/") else { return nil }
+        let page = InfoPage()
+        let session = URLSession(configuration: directConfiguration(timeout: 3, lifetime: 3), delegate: page, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        session.dataTask(with: url).resume()
+        guard page.done.wait(timeout: .now() + 3.5) == .success else { return nil }
+        let data = page.data
+        guard data.count <= 65_536, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let value = object["id"] as? String ?? (object["device"] as? [String: Any])?["id"] as? String,
+              validDeviceID(value) else { return nil }
+        return value
+    }
+
+    /// Finds devices on the local network reporting this device ID: asks who is there with an
+    /// SSDP search (UDP multicast to 239.255.255.250:1900), keeps answers from directly connected
+    /// subnets only, then checks each one's info page. Returns every match, because anyone can
+    /// copy the ID: the caller tries each with the pinned certificate.
+    static func find(deviceID: String) -> [String] {
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { return [] }
         defer { close(fd) }
         var wait = timeval(tv_sec: 0, tv_usec: 300_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
@@ -786,20 +836,27 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
                 }
             }
         }
+        let subnets = localSubnets()
         var hosts: [String] = []
         let deadline = Date().addingTimeInterval(3)
         var buffer = [UInt8](repeating: 0, count: 2048)
-        while Date() < deadline, hosts.count < 32 {
+        while Date() < deadline, hosts.count < 16 {
             var from = sockaddr_in()
             var length = socklen_t(MemoryLayout<sockaddr_in>.size)
             let n = withUnsafeMutablePointer(to: &from) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buffer, buffer.count, 0, $0, &length) }
             }
             guard n > 0 else { continue }
+            let sender = UInt32(bigEndian: from.sin_addr.s_addr)
+            guard subnets.contains(where: { sender & $0.mask == $0.network }),
+                  String(decoding: buffer[0..<min(n, 15)], as: UTF8.self).uppercased().hasPrefix("HTTP/1.1 200")
+            else { continue }
             let host = String(cString: inet_ntoa(from.sin_addr))
             if !hosts.contains(host) { hosts.append(host) }
         }
-        return hosts.first { SamsungRemote.deviceID(at: $0) == deviceID }
+        // At most about 15 more seconds of checking (12 s, plus the last page's 3.5 s limit).
+        let checkUntil = Date().addingTimeInterval(12)
+        return hosts.filter { Date() < checkUntil && SamsungRemote.deviceID(at: $0) == deviceID }
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -817,7 +874,8 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
         if pinned == nil || pinned == fingerprint {
             completionHandler(.useCredential, URLCredential(trust: trust))
         } else {
-            log("\(host): the monitor's certificate changed since pairing, refused (pair again if it was reset)")
+            log(searching ? "\(host): not the paired monitor (different certificate), skipped"
+                          : "\(host): the monitor's certificate changed since pairing, refused. If you reset or replaced it, pair again, on a network you trust")
             completionHandler(.cancelAuthenticationChallenge, nil)
         }
     }
@@ -829,7 +887,8 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
         if let token = token { query += "&token=" + token }
         guard SamsungRemote.validHost(host),
               let url = URL(string: "wss://\(host):8002/api/v2/channels/samsung.remote.control?\(query)") else { return nil }
-        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        let session = URLSession(configuration: SamsungRemote.directConfiguration(timeout: timeout + 5, lifetime: 120),
+                                 delegate: self, delegateQueue: nil)
         let socket = session.webSocketTask(with: url)
         socket.resume()
         let deadline = Date().addingTimeInterval(timeout)
@@ -861,8 +920,8 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
     enum PressResult { case sent, notConnected, failed }
 
     /// Presses remote keys in order (blocking). Source opens a menu, so it gets a longer pause.
-    func press(_ keys: [String], token: String) -> PressResult {
-        guard let link = open(token: token, timeout: 5) else { log("\(host): could not connect"); return .notConnected }
+    func press(_ keys: [String], token: String, connectTimeout: TimeInterval = 5) -> PressResult {
+        guard let link = open(token: token, timeout: connectTimeout) else { log("\(host): could not connect"); return .notConnected }
         defer { link.socket.cancel(with: .normalClosure, reason: nil); link.session.finishTasksAndInvalidate() }
         for key in keys where SamsungRemote.validKey(key) {
             let message = #"{"method":"ms.remote.control","params":{"Cmd":"Click","DataOfCmd":"\#(key)","Option":"false","TypeOfRemote":"SendRemoteKey"}}"#
@@ -897,13 +956,24 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
             return false
         }
         log("\(configuredHost): not at \(host), looking for it on the network")
-        guard let found = find(deviceID: id), found != host else { log("\(configuredHost): not found on the network"); return false }
-        log("\(configuredHost): found at \(found)")
-        guard SamsungRemote(host: found, pinned: credentials.certificate).press(keys, token: credentials.token) == .sent
-        else { return false }
-        credentials.lastHost = found == configuredHost ? nil : found
-        _ = credentials.save(configuredHost)
-        return true
+        // Only the device with the pinned certificate gets the token, so a fake answer can't
+        // take it; trying each match means one fake answer can't hide the real monitor either.
+        let giveUp = Date().addingTimeInterval(10)
+        for found in find(deviceID: id).filter({ $0 != host }).prefix(3) where Date() < giveUp {
+            let remote = SamsungRemote(host: found, pinned: credentials.certificate)
+            remote.searching = true
+            switch remote.press(keys, token: credentials.token, connectTimeout: 3) {
+            case .sent:
+                log("\(configuredHost): found at \(found)")
+                credentials.lastHost = found == configuredHost ? nil : found
+                _ = credentials.save(configuredHost)
+                return true
+            case .failed: return false  // reached it, but a key press failed: don't press again
+            case .notConnected: continue
+            }
+        }
+        log("\(configuredHost): not found on the network")
+        return false
     }
 }
 
@@ -966,7 +1036,12 @@ struct ScreenConfig {
                 }
                 input = .samsung(host: host, toOtherMac: toOther, toThisMac: toThis)
             }
-            screens.append(ScreenConfig(name: name, vendor: vendor, models: models, input: input))
+            let screen = ScreenConfig(name: name, vendor: vendor, models: models, input: input)
+            if screens.contains(where: { $0.key == screen.key || ($0.vendor == vendor && !Set($0.models).isDisjoint(with: models)) }) {
+                log("screens.json: \(name) has the same vendor and model as another screen, skipped (identical monitors aren't supported yet). Later screens' shortcuts move up by one")
+                continue
+            }
+            screens.append(screen)
         }
         return screens
     }
@@ -1021,7 +1096,9 @@ final class Screens {
             onAnnounce?(screen.key, true)
             return "\(screen.name) → other Mac"
         case .away:
-            turnOn(screen)
+            // If it can't be turned on here (e.g. its cable to this Mac was unplugged), say so and
+            // leave the other Mac alone, so neither Mac ends up without it.
+            guard turnOn(screen) else { return "\(screen.name): could not turn it on here" }
             busy.insert(screen.key)
             // The Mac where the key was pressed always switches the input: it works even if the
             // other Mac is off, asleep or out of date.
@@ -1074,8 +1151,16 @@ final class Screens {
         ScreensOff.save(off)
     }
 
+    /// Screens this Mac could still use if `id` went off: active ones, minus any that were given
+    /// away but left on (they show the other Mac).
+    private func workingScreens(besides id: CGDirectDisplayID) -> Int {
+        let givenAway = Set(configs.filter { keptOn.contains($0.key) }
+                                   .compactMap { Displays.find(vendor: $0.vendor, models: $0.models) })
+        return Displays.active().filter { $0 != id && !givenAway.contains($0) }.count
+    }
+
     private func turnOff(_ screen: ScreenConfig, _ id: CGDirectDisplayID) {
-        guard Displays.active().count > 1 else {
+        guard workingScreens(besides: id) > 0 else {
             keptOn.insert(screen.key)  // still counts as given away, so the next press takes it back
             log("\(screen.name): kept on here, it's this Mac's only working screen"); return
         }
@@ -1088,16 +1173,18 @@ final class Screens {
         }
     }
 
-    private func turnOn(_ screen: ScreenConfig) {
+    @discardableResult
+    private func turnOn(_ screen: ScreenConfig) -> Bool {
         keptOn.remove(screen.key)
-        guard let id = off[screen.key] else { return }
+        guard let id = off[screen.key] else { return Displays.find(vendor: screen.vendor, models: screen.models) != nil }
         if Displays.setEnabled(id, true) || Displays.find(vendor: screen.vendor, models: screen.models) != nil {
             off[screen.key] = nil
             ScreensOff.save(off)
             log("\(screen.name): turned on here")
-        } else {
-            log("\(screen.name): could not turn it on")
+            return true
         }
+        log("\(screen.name): could not turn it on")
+        return false
     }
 
     private func switchInput(_ screen: ScreenConfig, toThisMac: Bool, after delay: TimeInterval = 0,
@@ -1191,6 +1278,8 @@ if let flag = arguments.firstIndex(of: "--pair-samsung") {
         print("Paired, but could not save the pairing."); exit(1)
     }
     print("Paired. Saved to \(SamsungRemote.Credentials.file(host).path) (readable only by you).")
+    print("Monitor certificate (SHA-256): \(cert)")
+    print("LogiSwitch will only talk to the device with this certificate. Pair on a network you trust.")
     print(id == nil ? "Couldn't read the monitor's device ID, so it can't be found again if its address changes."
                     : "If its address changes, LogiSwitch will find it again on your network.")
     exit(0)
@@ -1214,6 +1303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var hotKeyRefs: [EventHotKeyRef?] = []
     var screenItems: [NSMenuItem] = []
     var link: Link?
+    var terminateSource: DispatchSourceSignal?
     var syncItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     var syncEnabled: Bool {
         get { UserDefaults.standard.object(forKey: "sync") as? Bool ?? true }
@@ -1244,6 +1334,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSApp.terminate(nil)
             return
         }
+
+        // pkill, launchctl and logout send SIGTERM, which skips applicationWillTerminate: turn it
+        // into a normal quit so screens LogiSwitch turned off come back on.
+        signal(SIGTERM, SIG_IGN)
+        let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        terminate.setEventHandler { NSApp.terminate(nil) }
+        terminate.resume()
+        terminateSource = terminate
 
         switcher = Switcher()
         if arguments.contains("--probe") {
@@ -1324,8 +1422,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
             var hotKey = EventHotKeyID()
-            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKey)
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                    nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKey) == noErr,
+                  hotKey.signature == OSType(0x4C475357) else { return OSStatus(eventNotHandledErr) }
             let id = Int(hotKey.id)
             DispatchQueue.main.async {
                 if id >= 10 { AppDelegate.shared.runScreen(id - 10) } else { AppDelegate.shared.switchNow() }
