@@ -6,6 +6,7 @@ Logitech multi-device mice usually have their channel button on the **bottom**, 
 
 - Press your keyboard's own **Easy-Switch key** (for example F1 / F2) and the **mouse follows automatically**. Switch the mouse and the keyboard follows.
 - Or press **⌥ + `** (Option + the key left of 1) to send both to the other Mac.
+- Optional: share **monitors** cabled to both Macs. **⌥ + 1** / **⌥ + 2** hand a monitor to the other Mac, and the Mac giving it up stops sending your pointer and windows there. See [Sharing monitors](#sharing-monitors-optional).
 
 No Logitech software, no account, no internet. One small Swift file you can read in a few minutes.
 
@@ -116,6 +117,63 @@ You should now see **⇄** in the menu bar. LogiSwitch starts by itself when you
 
 Your devices' own buttons still work normally. LogiSwitch only adds to them.
 
+### Sharing monitors (optional)
+
+If a monitor is cabled to **both** Macs, the Mac it isn't showing still thinks it's connected, so your pointer and windows disappear onto it. LogiSwitch can hand a monitor over properly: **⌥ + 1** for the first monitor, **⌥ + 2** for the second, and so on (or **⇄ → Give to Other Mac / Take Back**).
+
+- **Give** (this Mac has it): the monitor switches to the other Mac, this Mac stops using it (as if it were unplugged), and the other Mac starts using it again with its windows where they were.
+- **Take back** (this Mac gave it away): the reverse.
+- A Mac's **last working screen is never turned off**, so a Mac with its lid closed can't end up with no screen. Its input still switches.
+- **Quitting** LogiSwitch turns every screen it turned off back on. If it crashes, it remembers them when it starts again. To turn them back on from Terminal (for example over SSH): `~/Applications/LogiSwitch.app/Contents/MacOS/LogiSwitch --screens-on`.
+
+How the monitor's **input** gets switched depends on the monitor:
+
+| Monitor | How | Setup |
+|---|---|---|
+| Most monitors (DDC/CI) | Over the video cable | Input codes in `screens.json` |
+| Samsung Smart Monitors (Tizen) | Remote-control key presses over your local network | Pair once, key presses in `screens.json` |
+| Anything else | You press the monitor's input button; LogiSwitch still turns the screen off and on | Nothing |
+
+**Set it up on each Mac:**
+
+1. See your monitors and what LogiSwitch can do with them:
+
+   ```sh
+   ~/Applications/LogiSwitch.app/Contents/MacOS/LogiSwitch --list-screens
+   ```
+
+2. Create `~/Library/Application Support/LogiSwitch/screens.json`. List the monitors in the **same order on both Macs** (that order sets ⌥1, ⌥2…):
+
+   ```json
+   {
+     "screens": [
+       { "name": "Left", "vendor": 12462, "model": 26560,
+         "ddc": { "thisMac": "0x31", "otherMac": "0x11" } },
+       { "name": "Right", "vendor": 19501, "model": 57501,
+         "samsungTV": { "host": "192.168.1.20",
+                        "toOtherMac": ["KEY_SOURCE", "KEY_DOWN", "KEY_ENTER"],
+                        "toThisMac":  ["KEY_SOURCE", "KEY_UP", "KEY_ENTER"] } }
+     ]
+   }
+   ```
+
+   - `vendor` / `model`: from `--list-screens`.
+   - `ddc`: the monitor's input codes for this Mac and the other Mac. `--list-screens` shows the current one. Common codes are `0x0f` DisplayPort, `0x11` HDMI 1, `0x12` HDMI 2, `0x1b` USB-C, but makers vary (some Lenovo monitors use `0x31` for USB-C). On the other Mac the two codes are swapped.
+   - `samsungTV`: the monitor's IP address and the remote keys that switch it. Press **Source** on its remote to see its input panel. The current input starts highlighted, so the keys are relative to it: on the other Mac, `toOtherMac` and `toThisMac` are swapped. Give the monitor a fixed IP in your router so the address doesn't change.
+   - Leave both out for a monitor whose input you'll switch by hand.
+
+3. Samsung only: pair once on each Mac, then select **Allow** on the monitor within 30 seconds:
+
+   ```sh
+   ~/Applications/LogiSwitch.app/Contents/MacOS/LogiSwitch --pair-samsung 192.168.1.20
+   ```
+
+4. Restart LogiSwitch (**⇄ → Quit LogiSwitch**, then `open ~/Applications/LogiSwitch.app`).
+
+**Getting the Macs in step:** at first both Macs think they have every monitor. On the Mac that is *not* showing a monitor, use **⇄ → *monitor* → Turn Off Here Only** once. It turns the screen off without touching the monitor's input. After that, ⌥1 / ⌥2 keep both Macs in step.
+
+> Samsung key presses are sent blind: LogiSwitch can't see the monitor's menus. If a menu or app is open on the monitor, or it was switched with its own buttons, the keys can land on the wrong tile. Close it with the remote and press the key again. For the same reason, use the monitor's buttons *or* LogiSwitch for a Samsung, not a mix.
+
 **Updating:** in the LogiSwitch folder, run `git pull && ./install.sh` on each Mac. It always rebuilds from source and asks for your signing password once. Permissions are kept, and the installer tells you so.
 
 ## 6. Troubleshooting
@@ -133,6 +191,11 @@ Your devices' own buttons still work normally. LogiSwitch only adds to them.
 | macOS asks if LogiSwitch may use "LogiSwitch pairing key" | Happens at most once, when updating from an older version: the key is moved out of the Keychain into a file. Enter your Mac password and click **Allow**. |
 | Log says "no CHANGE_HOST support" | That device can't be switched by software. |
 | A device went to the wrong Mac | Check both devices use the same channel numbers for the same Mac (see step 2). |
+| ⌥1 / ⌥2 do nothing | Check `screens.json` (the log says if it's not valid) and restart LogiSwitch. Another app may already use the shortcut. |
+| A screen stays off | **⇄ → Turn All Screens Back On Here**, or from Terminal: `~/Applications/LogiSwitch.app/Contents/MacOS/LogiSwitch --screens-on`. |
+| The monitor didn't change input | DDC: check the codes with `--list-screens`. Samsung: the log says if it couldn't connect or isn't paired; check its IP address and pair again. |
+| Samsung opened the wrong thing | A menu was open, or it had been switched with its own buttons. Close it with the remote, pick the right input once, and use ⌥1 / ⌥2 from then on. |
+| Log says the monitor's certificate changed | The monitor was reset or replaced, or something else is answering at that address. If it's your monitor, pair again with `--pair-samsung`. |
 
 Log file: `~/Library/Logs/LogiSwitch.log`
 
@@ -153,6 +216,12 @@ LogiSwitch was written to need as little access as possible. Here is exactly wha
 - **No replays:** a message is accepted only if it's within 30 seconds of this Mac's clock, hasn't been seen before, and is **newer than the newest message ever accepted**. That last value is saved to disk, so a recorded message can't be replayed even after a restart.
 - **Flood protection:** at most 50 packets a second are looked at, and warnings are logged at most once a minute. The log is capped at 512 KB, so junk traffic can't fill your disk.
 - **Worst case if someone on your network had your key:** they could make your mouse and keyboard switch to your other Mac. That's annoying, but they **cannot** type, move the pointer or read anything.
+
+**Monitors (only if you set up `screens.json`)**
+- **Turning a screen off** uses a private macOS function (`CGSConfigureDisplayEnabled`), the same one display utilities like BetterDisplay use. It lasts until LogiSwitch turns the screen back on, until you quit LogiSwitch, or until you log out. Apple could change it in a future macOS. LogiSwitch looks it up when it runs, so if it's missing only this feature stops working.
+- **DDC** commands go over the video cable to the monitor only. LogiSwitch reads and sets the input source (`0x60`) and nothing else.
+- **Samsung Smart Monitors:** LogiSwitch connects only to the address in `screens.json`, over TLS on your local network, and sends only the `KEY_…` presses listed there. The monitor uses a self-signed certificate, so LogiSwitch saves its fingerprint when you pair and refuses to connect if it ever changes. The monitor's token and that fingerprint are kept in `~/Library/Application Support/LogiSwitch/samsung-<address>.json`, readable only by you. Anyone with the token on your network could press buttons on that monitor, nothing more.
+- **Screen messages** between the Macs use the same signed, replay-protected broadcast as device messages: `LGSS2`, a random one-time ID, the monitor's vendor and model number, given or taken, the time and a signature. Someone on the same Wi-Fi can see that a monitor changed hands and which model it is.
 
 **The pairing key**
 - Stored in `~/Library/Application Support/LogiSwitch/pairing-key`, readable only by your user (folder `700`, file `600`). `install.sh --join` passes it to the app through a pipe, so it never appears on a command line or in shell history.
@@ -212,7 +281,9 @@ install.sh           builds, installs to ~/Applications, stores the pairing key,
 uninstall.sh         removes the app, login item, pairing key, signing certificate, settings, logs and permission
 ```
 
-**Known limitations:** USB receivers aren't supported. If a device wakes from sleep on one Mac while the other device is on the other Mac, the other device is brought over too (that's how the follow works).
+- **Monitors:** a monitor switched to another input keeps the cable link alive, so macOS never sees it unplugged. LogiSwitch turns it off in software instead, matching each monitor by the vendor and model in its EDID. That means two identical monitors can't be told apart yet.
+
+**Known limitations:** USB receivers aren't supported. DDC input switching needs Apple silicon. If a device wakes from sleep on one Mac while the other device is on the other Mac, the other device is brought over too (that's how the follow works).
 
 ## License
 

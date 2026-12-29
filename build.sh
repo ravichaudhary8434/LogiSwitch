@@ -81,7 +81,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
-  <key>NSLocalNetworkUsageDescription</key><string>LogiSwitch tells your other Mac when your mouse or keyboard switches, so the other one can follow. Local network only, nothing goes to the internet.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>LogiSwitch tells your other Mac when your mouse, keyboard or a monitor switches, and can switch a Samsung Smart Monitor's input. Local network only, nothing goes to the internet.</string>
 </dict>
 </plist>
 PLIST

@@ -4,6 +4,8 @@
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin   # only macOS's own tools
 PLIST=~/Library/LaunchAgents/local.logiswitch.plist
 launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null
+# Turn back on any monitor LogiSwitch turned off, before the app and its settings go.
+~/Applications/LogiSwitch.app/Contents/MacOS/LogiSwitch --screens-on >/dev/null 2>&1
 rm -f "$PLIST"
 pkill -x LogiSwitch 2>/dev/null
 rm -rf ~/Applications/LogiSwitch.app

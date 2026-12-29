@@ -19,17 +19,26 @@
 // to the app; all but HID++ replies (report ID 0x11) are dropped unread, so key presses and
 // mouse movement are never stored, logged or sent anywhere.
 //
+//   Screens (optional, see "Screens" below and the README): ⌥1, ⌥2… hand a monitor that is
+//   cabled to both Macs to the other Mac. This Mac stops using it (macOS treats it as
+//   unplugged, so the pointer and windows stay off it), the monitor's input is switched, and
+//   the other Mac is told to start using it.
+//
 // Command line (used by install.sh; none of these need Input Monitoring except --probe):
-//   --probe     list devices and their channels, switch nothing
-//   --has-key   exit 0 if a pairing key is stored (moves a key stored by older versions)
-//   --new-key   create, store and print a new pairing key
-//   --set-key   read a pairing key from stdin and store it
+//   --probe            list devices and their channels, switch nothing
+//   --has-key          exit 0 if a pairing key is stored (moves a key stored by older versions)
+//   --new-key          create, store and print a new pairing key
+//   --set-key          read a pairing key from stdin and store it
+//   --list-screens     list connected monitors, with what screens.json needs for each
+//   --pair-samsung IP  pair with a Samsung Smart Monitor on the local network
+//   --screens-on       turn back on every screen LogiSwitch turned off (rescue)
 
 import AppKit
 import Carbon
 import IOKit.hid
 import CryptoKit
 import Security
+import CoreGraphics
 
 let logitechVendorID = 0x046D
 let softwareID: UInt8 = 0x0A
@@ -109,17 +118,22 @@ enum PairKey {
 
     @discardableResult
     static func save(_ key: String) -> Bool {
+        writePrivate(Data((key + "\n").utf8), to: file)
+    }
+
+    /// Writes a file in the private folder, readable only by your user (folder 0700, file
+    /// 0600): a private temp file is written, then renamed into place (atomic).
+    static func writePrivate(_ data: Data, to target: URL) -> Bool {
         let files = FileManager.default
         do {
             try files.createDirectory(at: directory, withIntermediateDirectories: true,
                                       attributes: [.posixPermissions: 0o700])
             try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            // Write a private temp file, then rename it into place (atomic).
-            let temp = directory.appendingPathComponent(".pairing-key.\(getpid())")
+            let temp = directory.appendingPathComponent(".\(target.lastPathComponent).\(getpid())")
             try? files.removeItem(at: temp)
-            guard files.createFile(atPath: temp.path, contents: Data((key + "\n").utf8),
+            guard files.createFile(atPath: temp.path, contents: data,
                                    attributes: [.posixPermissions: 0o600]) else { return false }
-            guard rename(temp.path, file.path) == 0 else { try? files.removeItem(at: temp); return false }
+            guard rename(temp.path, target.path) == 0 else { try? files.removeItem(at: temp); return false }
             return true
         } catch {
             return false
@@ -342,8 +356,11 @@ final class Switcher {
 
 // MARK: - Local network link (signed UDP broadcast)
 //
-// Message:  LGSW2|<nonce>|<product id>|<unix time ms>|<hmac>
+// Message:  LGSW2|<nonce>|<product id>|<unix time ms>|<hmac>      a device arrived here
+//           LGSS2|<nonce>|<screen><+|->|<unix time ms>|<hmac>     a screen changed hands
 //   nonce:  16 random hex chars, new for every message (no stable ID to track a Mac by)
+//   screen: 8 hex chars, the monitor's vendor + model number (e.g. 30ae67c0)
+//           "+" = the receiver takes this screen, "-" = the sender took it
 //   hmac:   HMAC-SHA256 over the first four fields, keyed with the pairing key
 // Accepted only if: sent from a directly connected subnet, correctly signed, within 30 s of
 // our clock, not seen before, and newer than the newest message ever accepted (persisted,
@@ -352,6 +369,7 @@ final class Switcher {
 final class Link {
     static let port: UInt16 = 47811
     var onDeviceArrived: ((Int) -> Void)?   // called on the main queue
+    var onScreen: ((String, Bool) -> Void)?  // screen key, true = it's ours now; main queue
 
     private let key: SymmetricKey
     private let fd: Int32
@@ -431,11 +449,21 @@ final class Link {
     }
 
     func announce(deviceArrived pid: Int) {
+        broadcast(kind: "LGSW2", payload: String(pid), describe: String(format: "device 0x%04lx", pid))
+    }
+
+    /// Tells the other Mac a screen changed hands: `theirsNow` true = it should take it.
+    func announce(screen key: String, theirsNow: Bool) {
+        broadcast(kind: "LGSS2", payload: key + (theirsNow ? "+" : "-"),
+                  describe: "screen \(key) \(theirsNow ? "given" : "taken")")
+    }
+
+    private func broadcast(kind: String, payload: String, describe: String) {
         queue.async { [self] in
             refreshInterfaces()
             guard let nonceBytes = PairKey.generate() else { return }
             let nonce = String(nonceBytes.prefix(16))
-            let body = "LGSW2|\(nonce)|\(pid)|\(nowMs())"
+            let body = "\(kind)|\(nonce)|\(payload)|\(nowMs())"
             let message = Array((body + "|" + hex(signature(body))).utf8)
             ownNonces[nonce] = Date()
             let targets = broadcasts
@@ -450,7 +478,7 @@ final class Link {
                     }
                 }
             }
-            log(String(format: "announced device 0x%04lx on %ld network(s)", pid, targets.count))
+            log("announced \(describe) on \(targets.count) network(s)")
         }
     }
 
@@ -477,11 +505,20 @@ final class Link {
         // Strict parsing: exactly five non-empty fields in the expected format.
         guard let text = String(bytes: buffer[0..<n], encoding: .utf8) else { return }
         let parts = text.split(separator: "|", omittingEmptySubsequences: false)
-        guard parts.count == 5, parts[0] == "LGSW2",
-              isLowerHex(parts[1], count: 16...16),
-              (1...5).contains(parts[2].count), parts[2].allSatisfy(\.isASCII), parts[2].allSatisfy(\.isNumber),
-              let pid = Int(parts[2]), pid <= 0xFFFF,
-              (1...14).contains(parts[3].count), parts[3].allSatisfy(\.isASCII), parts[3].allSatisfy(\.isNumber),
+        guard parts.count == 5, parts[0] == "LGSW2" || parts[0] == "LGSS2",
+              isLowerHex(parts[1], count: 16...16) else { return }
+        var pid = 0, screenKey = "", screenOurs = false
+        if parts[0] == "LGSW2" {
+            guard (1...5).contains(parts[2].count), parts[2].allSatisfy(\.isASCII), parts[2].allSatisfy(\.isNumber),
+                  let value = Int(parts[2]), value <= 0xFFFF else { return }
+            pid = value
+        } else {
+            guard parts[2].count == 9, let sign = parts[2].last, sign == "+" || sign == "-",
+                  isLowerHex(parts[2].dropLast(), count: 8...8) else { return }
+            screenKey = String(parts[2].dropLast())
+            screenOurs = sign == "+"
+        }
+        guard (1...14).contains(parts[3].count), parts[3].allSatisfy(\.isASCII), parts[3].allSatisfy(\.isNumber),
               let sentMs = Int64(parts[3]),
               isLowerHex(parts[4], count: 64...64) else { return }
         let nonce = String(parts[1])
@@ -514,7 +551,456 @@ final class Link {
         UserDefaults.standard.set(Int(sentMs), forKey: "lastAcceptedMs")
         seenNonces[nonce] = now
 
-        DispatchQueue.main.async { [weak self] in self?.onDeviceArrived?(pid) }
+        if parts[0] == "LGSW2" {
+            DispatchQueue.main.async { [weak self] in self?.onDeviceArrived?(pid) }
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.onScreen?(screenKey, screenOurs) }
+        }
+    }
+}
+
+// MARK: - Screens
+//
+// Optional. A monitor cabled to both Macs stays "connected" to the Mac it isn't showing, so
+// that Mac keeps putting the pointer and windows on it. For each monitor listed in
+// ~/Library/Application Support/LogiSwitch/screens.json (same order on both Macs), ⌥1, ⌥2…
+// hand it over:
+//   give (this Mac has it): switch the monitor's input to the other Mac, turn the screen off
+//        here, and tell the other Mac to turn it on.
+//   take (this Mac turned it off): turn it on here and tell the other Mac, which switches
+//        the input over and turns it off there.
+// "Turning off" uses the same private macOS call as display utilities such as BetterDisplay
+// (CGSConfigureDisplayEnabled). It lasts until LogiSwitch turns it back on, until you log out,
+// or until you quit LogiSwitch. A Mac's last working screen is never turned off.
+//
+// Switching the input, per monitor:
+//   ddc:        the standard DDC/CI "input source" command over the video cable (Apple silicon)
+//   samsungTV:  Samsung Smart Monitors ignore DDC but take remote-control key presses over the
+//               local network (port 8002, TLS). Pair once with --pair-samsung; the token and the
+//               monitor's certificate fingerprint are kept in a private file, and LogiSwitch
+//               refuses to talk to it if the certificate changes.
+//   neither:    the screen is still turned off and on; press the monitor's own button.
+
+/// Private system functions, looked up at run time so a missing one only disables a feature.
+enum PrivateAPI {
+    typealias AVCreate = @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>?
+    typealias AVI2C = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
+    typealias AVCopyEDID = @convention(c) (CFTypeRef, UnsafeMutablePointer<Unmanaged<CFData>?>) -> IOReturn
+    typealias DisplayEnable = @convention(c) (CGDisplayConfigRef, CGDirectDisplayID, Bool) -> CGError
+
+    static let handle = dlopen(nil, RTLD_NOW)
+    static func find<T>(_ name: String, _ type: T.Type) -> T? {
+        dlsym(handle, name).map { unsafeBitCast($0, to: type) }
+    }
+    static let avCreate = find("IOAVServiceCreateWithService", AVCreate.self)
+    static let avRead = find("IOAVServiceReadI2C", AVI2C.self)
+    static let avWrite = find("IOAVServiceWriteI2C", AVI2C.self)
+    static let avCopyEDID = find("IOAVServiceCopyEDID", AVCopyEDID.self)
+    static let displayEnable = find("CGSConfigureDisplayEnabled", DisplayEnable.self)
+}
+
+enum Displays {
+    static func active() -> [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        return Array(ids[0..<Int(count)])
+    }
+
+    static func find(vendor: Int, model: Int) -> CGDirectDisplayID? {
+        active().first { Int(CGDisplayVendorNumber($0)) == vendor && Int(CGDisplayModelNumber($0)) == model }
+    }
+
+    static func name(_ id: CGDirectDisplayID) -> String {
+        NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }?
+            .localizedName ?? "Display \(id)"
+    }
+
+    /// Turns a display on or off for this login session.
+    static func setEnabled(_ id: CGDirectDisplayID, _ on: Bool) -> Bool {
+        guard let enable = PrivateAPI.displayEnable else { log("this macOS has no display on/off call"); return false }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config = config else { return false }
+        guard enable(config, id, on) == .success else { CGCancelDisplayConfiguration(config); return false }
+        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+    }
+}
+
+/// DDC/CI over the video cable, via the display's IOAVService (Apple silicon only).
+enum DDC {
+    /// The service of the external display whose EDID has this vendor and model number.
+    static func service(vendor: Int, model: Int) -> CFTypeRef? {
+        guard let create = PrivateAPI.avCreate, let copyEDID = PrivateAPI.avCopyEDID else { return nil }
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &iterator) == KERN_SUCCESS
+        else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var found: CFTypeRef?
+        while case let entry = IOIteratorNext(iterator), entry != 0 {
+            defer { IOObjectRelease(entry) }
+            guard found == nil,
+                  (IORegistryEntryCreateCFProperty(entry, "Location" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? String) == "External",
+                  let service = create(kCFAllocatorDefault, entry)?.takeRetainedValue() else { continue }
+            var edid: Unmanaged<CFData>?
+            guard copyEDID(service, &edid) == kIOReturnSuccess, let data = edid?.takeRetainedValue() as Data?,
+                  data.count >= 12 else { continue }
+            let b = [UInt8](data)
+            if Int(b[8]) << 8 | Int(b[9]) == vendor, Int(b[10]) | Int(b[11]) << 8 == model { found = service }
+        }
+        return found
+    }
+
+    private static func checksummed(_ bytes: [UInt8]) -> [UInt8] {
+        bytes + [bytes.reduce(0x6E ^ 0x51, ^)]
+    }
+
+    /// Reads a VCP feature's current value, or nil if the monitor doesn't answer.
+    static func read(_ service: CFTypeRef, _ code: UInt8) -> Int? {
+        guard let write = PrivateAPI.avWrite, let read = PrivateAPI.avRead else { return nil }
+        var request = checksummed([0x82, 0x01, code])
+        for _ in 0..<4 {
+            usleep(10_000)
+            guard write(service, 0x37, 0x51, &request, UInt32(request.count)) == kIOReturnSuccess else { continue }
+            usleep(50_000)
+            var reply = [UInt8](repeating: 0, count: 12)
+            guard read(service, 0x37, 0x51, &reply, 12) == kIOReturnSuccess else { continue }
+            if reply[2] == 0x02, reply[3] == 0x00, reply[4] == code { return Int(reply[8]) << 8 | Int(reply[9]) }
+        }
+        return nil
+    }
+
+    static func write(_ service: CFTypeRef, _ code: UInt8, _ value: UInt8) -> Bool {
+        guard let write = PrivateAPI.avWrite else { return false }
+        var request = checksummed([0x84, 0x03, code, 0x00, value])
+        var sent = false
+        for _ in 0..<2 {  // sent twice: DDC has no acknowledgement and setting a value is idempotent
+            usleep(20_000)
+            if write(service, 0x37, 0x51, &request, UInt32(request.count)) == kIOReturnSuccess { sent = true }
+        }
+        return sent
+    }
+}
+
+/// A Samsung Smart Monitor's network remote control (Tizen, wss://<host>:8002).
+final class SamsungRemote: NSObject, URLSessionDelegate {
+    let host: String
+    private let pinned: String?           // SHA-256 of the monitor's certificate, from pairing
+    private(set) var certificate: String?  // fingerprint seen on this connection
+
+    init(host: String, pinned: String?) { self.host = host; self.pinned = pinned }
+
+    /// Host names and IPv4 addresses only, so the value can't change the URL's meaning.
+    static func validHost(_ s: String) -> Bool {
+        (1...253).contains(s.count) && s.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "." || $0 == "-"
+        }
+    }
+
+    static func validKey(_ s: String) -> Bool {
+        s.hasPrefix("KEY_") && (5...32).contains(s.count) && s.unicodeScalars.allSatisfy {
+            ("A"..."Z").contains($0) || ("0"..."9").contains($0) || $0 == "_"
+        }
+    }
+
+    // Pairing data: ~/Library/Application Support/LogiSwitch/samsung-<host>.json, private (0600).
+    static func credentialsFile(_ host: String) -> URL {
+        PairKey.directory.appendingPathComponent("samsung-\(host).json")
+    }
+
+    static func loadCredentials(_ host: String) -> (token: String, certificate: String)? {
+        guard let data = try? Data(contentsOf: credentialsFile(host)),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+              let token = object["token"], let cert = object["certificate"],
+              (1...64).contains(token.count), token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              isLowerHex(Substring(cert), count: 64...64) else { return nil }
+        return (token, cert)
+    }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust, space.host == host,
+              let trust = space.serverTrust,
+              let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first else {
+            completionHandler(.cancelAuthenticationChallenge, nil); return
+        }
+        let fingerprint = hex(SHA256.hash(data: SecCertificateCopyData(leaf) as Data))
+        certificate = fingerprint
+        // The monitor's certificate is self-signed, so it is pinned at pairing instead of checked
+        // against a certificate authority.
+        if pinned == nil || pinned == fingerprint {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            log("\(host): the monitor's certificate changed since pairing, refused (pair again if it was reset)")
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+
+    /// Opens the remote-control channel and waits (blocking, up to `timeout`) for the monitor
+    /// to accept it. Returns the socket and the token the monitor sent, if any.
+    func open(token: String?, timeout: TimeInterval) -> (socket: URLSessionWebSocketTask, session: URLSession, token: String?)? {
+        var query = "name=" + Data("LogiSwitch".utf8).base64EncodedString()
+        if let token = token { query += "&token=" + token }
+        guard SamsungRemote.validHost(host),
+              let url = URL(string: "wss://\(host):8002/api/v2/channels/samsung.remote.control?\(query)") else { return nil }
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        let socket = session.webSocketTask(with: url)
+        socket.resume()
+        let deadline = Date().addingTimeInterval(timeout)
+        while deadline.timeIntervalSinceNow > 0 {
+            let done = DispatchSemaphore(value: 0)
+            var text: String?, failed = false
+            socket.receive { result in
+                switch result {
+                case .success(.string(let t)): text = t
+                case .success: break
+                case .failure: failed = true
+                }
+                done.signal()
+            }
+            if done.wait(timeout: .now() + max(0, deadline.timeIntervalSinceNow)) == .timedOut || failed { break }
+            guard let t = text, let object = try? JSONSerialization.jsonObject(with: Data(t.utf8)) as? [String: Any],
+                  let event = object["event"] as? String else { continue }
+            if event == "ms.channel.connect" {
+                return (socket, session, (object["data"] as? [String: Any])?["token"] as? String)
+            }
+            if event == "ms.channel.unauthorized" { log("\(host): the monitor refused LogiSwitch (pair again)"); break }
+            if event == "ms.channel.timeOut" { log("\(host): Allow wasn't pressed on the monitor in time"); break }
+        }
+        socket.cancel(with: .goingAway, reason: nil)
+        session.invalidateAndCancel()
+        return nil
+    }
+
+    /// Presses remote keys in order (blocking). Source opens a menu, so it gets a longer pause.
+    func press(_ keys: [String], token: String) -> Bool {
+        guard let link = open(token: token, timeout: 8) else { log("\(host): could not connect"); return false }
+        defer { link.socket.cancel(with: .normalClosure, reason: nil); link.session.finishTasksAndInvalidate() }
+        for key in keys where SamsungRemote.validKey(key) {
+            let message = #"{"method":"ms.remote.control","params":{"Cmd":"Click","DataOfCmd":"\#(key)","Option":"false","TypeOfRemote":"SendRemoteKey"}}"#
+            let sent = DispatchSemaphore(value: 0)
+            var error: Error?
+            link.socket.send(.string(message)) { error = $0; sent.signal() }
+            if sent.wait(timeout: .now() + 3) == .timedOut || error != nil { log("\(host): sending \(key) failed"); return false }
+            Thread.sleep(forTimeInterval: key == "KEY_SOURCE" ? 1.5 : 0.8)
+        }
+        return true
+    }
+}
+
+struct ScreenConfig {
+    enum Input {
+        case ddc(thisMac: UInt8, otherMac: UInt8)
+        case samsung(host: String, toOtherMac: [String], toThisMac: [String])
+        case manual
+    }
+    let name: String
+    let vendor: Int
+    let model: Int
+    let input: Input
+    var key: String { String(format: "%04x%04x", vendor & 0xFFFF, model & 0xFFFF) }
+
+    static var file: URL { PairKey.directory.appendingPathComponent("screens.json") }
+
+    /// Accepts 49, "49" or "0x31".
+    private static func number(_ value: Any?) -> Int? {
+        if let n = value as? Int { return n }
+        guard let s = (value as? String)?.lowercased() else { return nil }
+        return s.hasPrefix("0x") ? Int(s.dropFirst(2), radix: 16) : Int(s)
+    }
+
+    /// Reads screens.json. Returns [] if there is none; logs and skips entries it can't use.
+    static func load() -> [ScreenConfig] {
+        guard let data = try? Data(contentsOf: file) else { return [] }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = root["screens"] as? [[String: Any]] else {
+            log("screens.json is not valid, screens are off"); return []
+        }
+        var screens: [ScreenConfig] = []
+        for (index, entry) in list.prefix(9).enumerated() {
+            guard let vendor = number(entry["vendor"]), let model = number(entry["model"]),
+                  (0...0xFFFF).contains(vendor), (0...0xFFFF).contains(model) else {
+                log("screens.json: screen \(index + 1) needs a vendor and model number, skipped"); continue
+            }
+            let name = String((entry["name"] as? String ?? "Screen \(index + 1)").prefix(40))
+            var input = Input.manual
+            if let ddc = entry["ddc"] as? [String: Any] {
+                guard let mine = number(ddc["thisMac"]), let other = number(ddc["otherMac"]),
+                      (1...0xFF).contains(mine), (1...0xFF).contains(other) else {
+                    log("screens.json: \(name): ddc needs thisMac and otherMac input codes, skipped"); continue
+                }
+                input = .ddc(thisMac: UInt8(mine), otherMac: UInt8(other))
+            } else if let tv = entry["samsungTV"] as? [String: Any] {
+                guard let host = tv["host"] as? String, SamsungRemote.validHost(host),
+                      let toOther = tv["toOtherMac"] as? [String], let toThis = tv["toThisMac"] as? [String],
+                      (1...10).contains(toOther.count), (1...10).contains(toThis.count),
+                      (toOther + toThis).allSatisfy(SamsungRemote.validKey) else {
+                    log("screens.json: \(name): samsungTV needs host, toOtherMac and toThisMac (KEY_… names), skipped"); continue
+                }
+                input = .samsung(host: host, toOtherMac: toOther, toThisMac: toThis)
+            }
+            screens.append(ScreenConfig(name: name, vendor: vendor, model: model, input: input))
+        }
+        return screens
+    }
+}
+
+/// Which screens this Mac turned off, kept on disk so a crash or restart doesn't forget them.
+/// Display IDs only mean something within one login session; stale entries are dropped.
+enum ScreensOff {
+    static let defaultsKey = "screensOff"
+    static func load() -> [String: CGDirectDisplayID] {
+        let saved = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Int] ?? [:]
+        let active = Set(Displays.active())
+        return saved.compactMapValues { $0 > 0 && $0 <= Int(UInt32.max) ? CGDirectDisplayID($0) : nil }
+            .filter { !active.contains($0.value) }  // on again (e.g. after logging out): forget it
+    }
+    static func save(_ off: [String: CGDirectDisplayID]) {
+        UserDefaults.standard.set(off.mapValues { Int($0) }, forKey: defaultsKey)
+    }
+}
+
+final class Screens {
+    let configs: [ScreenConfig]
+    var onAnnounce: ((String, Bool) -> Void)?  // screen key, true = the other Mac takes it
+    private(set) var off: [String: CGDirectDisplayID]
+    private var busy = Set<String>()
+    private let work = DispatchQueue(label: "local.logiswitch.screens")  // DDC and network I/O
+
+    enum State { case here(CGDirectDisplayID), away, missing }
+
+    init(configs: [ScreenConfig]) {
+        self.configs = configs
+        off = ScreensOff.load()
+        ScreensOff.save(off)
+    }
+
+    func state(_ screen: ScreenConfig) -> State {
+        if let id = Displays.find(vendor: screen.vendor, model: screen.model) { return .here(id) }
+        return off[screen.key] != nil ? .away : .missing
+    }
+
+    /// ⌥1, ⌥2…: give the screen away if it's here, take it back if this Mac turned it off.
+    func toggle(_ index: Int) -> String {
+        guard configs.indices.contains(index) else { return "No screen \(index + 1)" }
+        let screen = configs[index]
+        guard !busy.contains(screen.key) else { return "\(screen.name): still switching" }
+        switch state(screen) {
+        case .here(let id):
+            handOver(screen, id)
+            onAnnounce?(screen.key, true)
+            return "\(screen.name) → other Mac"
+        case .away:
+            turnOn(screen)
+            busy.insert(screen.key)
+            if case .ddc = screen.input {  // idempotent, so also done here in case the other Mac is away
+                switchInput(screen, toThisMac: true, after: 1.5) { self.busy.remove(screen.key) }
+            } else {
+                busy.remove(screen.key)  // the other Mac switches the input (it knows where it starts)
+            }
+            onAnnounce?(screen.key, false)
+            return "\(screen.name) → this Mac"
+        case .missing:
+            return "\(screen.name): not connected"
+        }
+    }
+
+    /// The other Mac gave this screen to us (`ours`), or took it.
+    func otherMac(changed key: String, ours: Bool) {
+        guard let screen = configs.first(where: { $0.key == key }) else { return }
+        if ours {
+            if off[key] != nil { log("\(screen.name): the other Mac gave it back"); turnOn(screen) }
+        } else if case .here(let id) = state(screen), !busy.contains(key) {
+            log("\(screen.name): the other Mac took it")
+            handOver(screen, id)
+        }
+    }
+
+    /// Switches the monitor to the other Mac and turns it off here. DDC needs the screen on,
+    /// so there the input is switched first; otherwise the screen goes off right away.
+    private func handOver(_ screen: ScreenConfig, _ id: CGDirectDisplayID) {
+        busy.insert(screen.key)
+        if case .ddc = screen.input {
+            switchInput(screen, toThisMac: false) {
+                self.busy.remove(screen.key)
+                if case .here(let current) = self.state(screen) { self.turnOff(screen, current) }
+            }
+        } else {
+            turnOff(screen, id)
+            switchInput(screen, toThisMac: false) { self.busy.remove(screen.key) }
+        }
+    }
+
+    /// Menu: turn it off here without touching the monitor's input.
+    func turnOffHereOnly(_ index: Int) {
+        guard configs.indices.contains(index), case .here(let id) = state(configs[index]) else { return }
+        turnOff(configs[index], id)
+    }
+
+    func turnAllOn() {
+        for screen in configs where off[screen.key] != nil { turnOn(screen) }
+        for (key, id) in off { if Displays.setEnabled(id, true) { off[key] = nil } }  // not in screens.json any more
+        ScreensOff.save(off)
+    }
+
+    private func turnOff(_ screen: ScreenConfig, _ id: CGDirectDisplayID) {
+        guard Displays.active().count > 1 else {
+            log("\(screen.name): kept on here, it's this Mac's only working screen"); return
+        }
+        if Displays.setEnabled(id, false) {
+            off[screen.key] = id
+            ScreensOff.save(off)
+            log("\(screen.name): turned off here")
+        } else {
+            log("\(screen.name): could not turn it off")
+        }
+    }
+
+    private func turnOn(_ screen: ScreenConfig) {
+        guard let id = off[screen.key] else { return }
+        if Displays.setEnabled(id, true) || Displays.find(vendor: screen.vendor, model: screen.model) != nil {
+            off[screen.key] = nil
+            ScreensOff.save(off)
+            log("\(screen.name): turned on here")
+        } else {
+            log("\(screen.name): could not turn it on")
+        }
+    }
+
+    private func switchInput(_ screen: ScreenConfig, toThisMac: Bool, after delay: TimeInterval = 0,
+                             done: @escaping () -> Void) {
+        let finish = { DispatchQueue.main.async(execute: done) }
+        switch screen.input {
+        case .manual:
+            finish()
+        case .ddc(let mine, let other):
+            let target = toThisMac ? mine : other
+            work.asyncAfter(deadline: .now() + delay) {
+                defer { finish() }
+                // After turning a screen on, its DDC link can take a moment to come back.
+                for attempt in 0..<5 {
+                    if let service = DDC.service(vendor: screen.vendor, model: screen.model) {
+                        if DDC.read(service, 0x60) == Int(target) { log("\(screen.name): input already set"); return }
+                        let ok = DDC.write(service, 0x60, target)
+                        log(String(format: "\(screen.name): input -> 0x%02x %@", target, ok ? "sent" : "failed"))
+                        return
+                    }
+                    if attempt < 4 { Thread.sleep(forTimeInterval: 1) }
+                }
+                log("\(screen.name): no DDC connection found, press the monitor's input button")
+            }
+        case .samsung(let host, let toOther, let toThis):
+            work.async {
+                defer { finish() }
+                guard let credentials = SamsungRemote.loadCredentials(host) else {
+                    log("\(screen.name): not paired, run LogiSwitch --pair-samsung \(host)"); return
+                }
+                let ok = SamsungRemote(host: host, pinned: credentials.certificate)
+                    .press(toThisMac ? toThis : toOther, token: credentials.token)
+                log("\(screen.name): input keys \(ok ? "sent" : "failed")")
+            }
+        }
     }
 }
 
@@ -541,15 +1027,59 @@ if arguments.contains("--set-key") {
     }
     exit(0)
 }
+if arguments.contains("--list-screens") {
+    let displays = Displays.active().filter { CGDisplayIsBuiltin($0) == 0 }
+    if displays.isEmpty { print("No external monitors are on right now.") }
+    for id in displays {
+        let vendor = Int(CGDisplayVendorNumber(id)), model = Int(CGDisplayModelNumber(id))
+        print("\(Displays.name(id))\n  \"vendor\": \(vendor), \"model\": \(model)")
+        if let service = DDC.service(vendor: vendor, model: model), let input = DDC.read(service, 0x60) {
+            print(String(format: "  DDC works. Showing input 0x%02x now (this Mac's input, if it's showing this Mac).", input))
+        } else {
+            print("  No DDC reply: use \"samsungTV\" if it's a Samsung Smart Monitor, otherwise leave input switching out.")
+        }
+    }
+    print("\nConfig file: \(ScreenConfig.file.path)  (see README → Screens)")
+    exit(0)
+}
+if let flag = arguments.firstIndex(of: "--pair-samsung") {
+    guard arguments.count > flag + 1, SamsungRemote.validHost(arguments[flag + 1]) else {
+        print("Usage: LogiSwitch --pair-samsung <monitor's IP address>"); exit(1)
+    }
+    let host = arguments[flag + 1]
+    print("Asking \(host) to allow LogiSwitch. Select Allow on the monitor within 30 seconds…")
+    let remote = SamsungRemote(host: host, pinned: nil)
+    guard let link = remote.open(token: nil, timeout: 40), let token = link.token, let cert = remote.certificate else {
+        print("Pairing failed (no Allow, or not a Samsung Smart Monitor). Details: ~/Library/Logs/LogiSwitch.log")
+        logQueue.sync {}; exit(1)
+    }
+    link.socket.cancel(with: .normalClosure, reason: nil)
+    let data = try! JSONSerialization.data(withJSONObject: ["token": token, "certificate": cert])
+    guard (1...64).contains(token.count), token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+          PairKey.writePrivate(data, to: SamsungRemote.credentialsFile(host)) else {
+        print("Paired, but could not save the pairing."); exit(1)
+    }
+    print("Paired. Saved to \(SamsungRemote.credentialsFile(host).path) (readable only by you).")
+    exit(0)
+}
+if arguments.contains("--screens-on") {
+    var off = ScreensOff.load()
+    for (key, id) in off where Displays.setEnabled(id, true) { off[key] = nil }
+    ScreensOff.save(off)
+    print(off.isEmpty ? "All screens LogiSwitch turned off are on again." : "Some screens could not be turned on: \(off)")
+    exit(off.isEmpty ? 0 : 1)
+}
 
 // MARK: - App (menu bar + global shortcut)
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static var shared: AppDelegate!
     var switcher: Switcher!
+    var screens = Screens(configs: [])
     var statusItem: NSStatusItem!
     var lastResultItem = NSMenuItem(title: "Ready", action: nil, keyEquivalent: "")
-    var hotKeyRef: EventHotKeyRef?
+    var hotKeyRefs: [EventHotKeyRef?] = []
+    var screenItems: [NSMenuItem] = []
     var link: Link?
     var syncItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     var syncEnabled: Bool {
@@ -593,7 +1123,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         PairKey.migrate()
+        screens = Screens(configs: ScreenConfig.load())
+        if !screens.configs.isEmpty {
+            log("Screens: " + screens.configs.enumerated().map { "⌥\($0.offset + 1) \($0.element.name)" }.joined(separator: ", "))
+        }
         if let pairKey = PairKey.load(), let link = Link(pairKey: pairKey) {
+            screens.onAnnounce = { key, theirs in link.announce(screen: key, theirsNow: theirs) }
+            link.onScreen = { [weak self] key, ours in self?.screens.otherMac(changed: key, ours: ours) }
             switcher.onArrival = { [weak self] pid in
                 if self?.syncEnabled == true { link.announce(deviceArrived: pid) }
             }
@@ -626,6 +1162,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncItem.target = self
         refreshSyncItem()
         menu.addItem(syncItem)
+        if !screens.configs.isEmpty {
+            menu.addItem(.separator())
+            for index in screens.configs.indices {
+                let header = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+                let toggle = NSMenuItem(title: "", action: #selector(toggleScreen(_:)), keyEquivalent: "\(index + 1)")
+                toggle.keyEquivalentModifierMask = [.option]
+                let offOnly = NSMenuItem(title: "Turn Off Here Only (don't switch input)",
+                                         action: #selector(turnOffHereOnly(_:)), keyEquivalent: "")
+                for item in [toggle, offOnly] { item.tag = index; item.target = self; item.indentationLevel = 1 }
+                screenItems += [header, toggle, offOnly]
+                [header, toggle, offOnly].forEach(menu.addItem)
+            }
+            let allOn = NSMenuItem(title: "Turn All Screens Back On Here", action: #selector(turnAllScreensOn), keyEquivalent: "")
+            allOn.target = self
+            menu.addItem(allOn)
+            menu.delegate = self
+        }
         menu.addItem(.separator())
         let logItem = NSMenuItem(title: "Show Log", action: #selector(showLog), keyEquivalent: "")
         logItem.target = self
@@ -636,19 +1189,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func registerHotKey() {
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            DispatchQueue.main.async { AppDelegate.shared.switchNow() }
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            var hotKey = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKey)
+            let id = Int(hotKey.id)
+            DispatchQueue.main.async {
+                if id >= 10 { AppDelegate.shared.runScreen(id - 10) } else { AppDelegate.shared.switchNow() }
+            }
             return noErr
         }, 1, &eventType, nil, nil)
 
-        let hotKeyID = EventHotKeyID(signature: OSType(0x4C475357), id: 1)  // 'LGSW'
-        let status = RegisterEventHotKey(UInt32(kVK_ANSI_Grave), UInt32(optionKey),
-                                         hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
-        log(status == noErr ? "Shortcut ⌥` registered" : "Shortcut registration failed: \(status)")
+        // id 1: ⌥`   id 10 + n: ⌥(n + 1) for screen n
+        let digitKeys = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+                         kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+        var keys = [(kVK_ANSI_Grave, 1, "⌥`")]
+        for index in screens.configs.indices { keys.append((digitKeys[index], 10 + index, "⌥\(index + 1)")) }
+        for (keyCode, id, label) in keys {
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(UInt32(keyCode), UInt32(optionKey),
+                                             EventHotKeyID(signature: OSType(0x4C475357), id: UInt32(id)),  // 'LGSW'
+                                             GetApplicationEventTarget(), 0, &ref)
+            hotKeyRefs.append(ref)
+            log(status == noErr ? "Shortcut \(label) registered" : "Shortcut \(label) registration failed: \(status)")
+        }
     }
 
     @objc func switchNow() {
         lastResultItem.title = "Last: " + switcher.switchToOtherMac()
+    }
+
+    func runScreen(_ index: Int) {
+        lastResultItem.title = "Last: " + screens.toggle(index)
+    }
+
+    @objc func toggleScreen(_ sender: NSMenuItem) { runScreen(sender.tag) }
+
+    @objc func turnOffHereOnly(_ sender: NSMenuItem) { screens.turnOffHereOnly(sender.tag) }
+
+    @objc func turnAllScreensOn() { screens.turnAllOn() }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for (index, screen) in screens.configs.enumerated() where screenItems.count >= 3 * (index + 1) {
+            let header = screenItems[3 * index], toggle = screenItems[3 * index + 1], offOnly = screenItems[3 * index + 2]
+            switch screens.state(screen) {
+            case .here:
+                header.title = "\(screen.name): on this Mac"
+                toggle.title = "Give to Other Mac"; toggle.isHidden = false; offOnly.isHidden = false
+            case .away:
+                header.title = "\(screen.name): given to the other Mac"
+                toggle.title = "Take Back"; toggle.isHidden = false; offOnly.isHidden = true
+            case .missing:
+                header.title = "\(screen.name): not connected"
+                toggle.isHidden = true; offOnly.isHidden = true
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        screens.turnAllOn()  // quitting must never leave a screen off
+        logQueue.sync {}
     }
 
     func refreshSyncItem() {
