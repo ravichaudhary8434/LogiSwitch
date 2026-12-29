@@ -76,7 +76,7 @@ You need:
    ./install.sh
    ```
 
-   The first time, it creates a **code-signing certificate** for LogiSwitch on your Mac and asks you to **choose a password** for it: at least 12 characters, typed twice (once, then again to confirm). Pick something you'll remember, ideally saved in your password manager. You'll type it again on each update. This is what lets macOS remember LogiSwitch's permission across updates. See [Security and privacy](#7-security-and-privacy).
+   The first time, it creates a **code-signing certificate** for LogiSwitch on your Mac and asks you to **choose a password** for it, typed twice (once, then again to confirm). Any password works; 12+ characters is recommended. Pick something you'll remember, ideally saved in your password manager. You'll type it again on each update. This is what lets macOS remember LogiSwitch's permission across updates. See [Security and privacy](#7-security-and-privacy).
 
 2. At the end it prints a **pairing key**, a line like `New pairing key: 3f9c…`. You need it for the second Mac. Treat it like a password. It's also saved in your Keychain as "LogiSwitch pairing key".
 3. macOS shows **"LogiSwitch needs Input Monitoring"**. Click **Open Settings** and switch **LogiSwitch** on.
@@ -161,7 +161,7 @@ LogiSwitch was written to need as little access as possible. Here is exactly wha
 **The signing certificate**
 - macOS ties permissions such as Input Monitoring to an app's code signature. Without a developer certificate, every rebuild looks like a new app and loses the permission. So `build.sh` creates a **self-signed certificate on your Mac** and signs every build with it, and macOS keeps the permission across updates. The certificate is made on your Mac and never uploaded anywhere. Like any keychain, its encrypted file is included in your backups (e.g. Time Machine).
 - The app is signed with Apple's **hardened runtime**, so other software can't load its own code into LogiSwitch to borrow its permission or its pairing key.
-- The certificate lives in **its own keychain** (`~/Library/Keychains/logiswitch-signing.keychain-db`), protected by your password (at least 12 characters). The private key can't be exported, and it is never written to disk unencrypted, not even temporarily.
+- The certificate lives in **its own keychain** (`~/Library/Keychains/logiswitch-signing.keychain-db`), protected by your password (any length; 12+ characters recommended, since someone who copies the keychain file could try to guess a short one). The private key can't be exported, and it is never written to disk unencrypted, not even temporarily.
 - The keychain is unlocked only for the signing step (well under a second) and locked again on every exit path, including Ctrl-C. It also locks on sleep and after 5 minutes. If setup is interrupted, it's undone automatically.
 - `install.sh` compares the new build's signature with the installed one. If they differ (first install, new certificate, or switching to/from `LOGISWITCH_ADHOC=1`), it clears the old Input Monitoring entry so macOS asks once, cleanly.
 - The certificate is valid for 10 years. After that, follow "Forgot the signing password" under Troubleshooting to make a new one.

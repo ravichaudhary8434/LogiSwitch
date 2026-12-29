@@ -22,7 +22,7 @@ APP=build/LogiSwitch.app
 SIGN_KC=~/Library/Keychains/logiswitch-signing.keychain-db
 SIGN_ID="LogiSwitch Local Signing"
 CODESIGN_FLAGS=(--force --options runtime --timestamp=none)
-MIN_PASSWORD=12
+SUGGESTED_PASSWORD=12   # shorter is allowed, with a warning
 
 # --- cleanup on every exit path, including Ctrl-C ---------------------------------------
 TMP_DIR=""
@@ -91,18 +91,20 @@ create_signing_identity() {
   need_terminal
   echo
   echo "One-time setup: creating a code-signing certificate for LogiSwitch on this Mac."
-  echo "Choose a password to protect it (at least $MIN_PASSWORD characters)."
+  echo "Choose a password to protect it."
   echo "You'll type it again whenever you update LogiSwitch."
-  local pw="" pw2="" try
+  local pw="" pw2="" try matched=0
   for try in 1 2 3; do
     IFS= read -rs "pw?New signing password: "; echo
-    if (( ${#pw} < MIN_PASSWORD )); then echo "Too short: use at least $MIN_PASSWORD characters."; continue; fi
     IFS= read -rs "pw2?Type it again: "; echo
-    [[ $pw == "$pw2" ]] && break
-    echo "They didn't match."; pw=""
+    if [[ $pw == "$pw2" ]]; then matched=1; break; fi
+    echo "They didn't match."
   done
   unset pw2
-  if (( ${#pw} < MIN_PASSWORD )); then echo "No password set." >&2; exit 1; fi
+  if (( ! matched )); then echo "No password set." >&2; exit 1; fi
+  if (( ${#pw} < SUGGESTED_PASSWORD )); then
+    echo "Note: passwords under $SUGGESTED_PASSWORD characters are easier to guess if someone copies the keychain file."
+  fi
 
   # The private key is never written unencrypted: openssl encrypts it with a random one-time
   # password that is handed over through pipes (fd:3 / fd:4), never on a command line.
