@@ -159,7 +159,7 @@ How the monitor's **input** gets switched depends on the monitor:
 
    - `vendor` / `model`: from `--list-screens`.
    - `ddc`: the monitor's input codes for this Mac and the other Mac. `--list-screens` shows the current one. Common codes are `0x0f` DisplayPort, `0x11` HDMI 1, `0x12` HDMI 2, `0x1b` USB-C, but makers vary (some Lenovo monitors use `0x31` for USB-C). On the other Mac the two codes are swapped.
-   - `samsungTV`: the monitor's IP address and the remote keys that switch it. Press **Source** on its remote to see its input panel. The current input starts highlighted, so the keys are relative to it: on the other Mac, `toOtherMac` and `toThisMac` are swapped. Give the monitor a fixed IP in your router so the address doesn't change.
+   - `samsungTV`: the monitor's IP address and the remote keys that switch it. Press **Source** on its remote to see its input panel. The current input starts highlighted, so the keys are relative to it: on the other Mac, `toOtherMac` and `toThisMac` are swapped. If the monitor's address changes later, LogiSwitch finds it again by itself (see below). A fixed address in your router still makes it faster.
    - Leave both out for a monitor whose input you'll switch by hand.
 
 3. Samsung only: pair once on each Mac, then select **Allow** on the monitor within 30 seconds:
@@ -221,6 +221,7 @@ LogiSwitch was written to need as little access as possible. Here is exactly wha
 - **Turning a screen off** uses a private macOS function (`CGSConfigureDisplayEnabled`), the same one display utilities like BetterDisplay use. It lasts until LogiSwitch turns the screen back on, until you quit LogiSwitch, or until you log out. Apple could change it in a future macOS. LogiSwitch looks it up when it runs, so if it's missing only this feature stops working.
 - **DDC** commands go over the video cable to the monitor only. LogiSwitch reads and sets the input source (`0x60`) and nothing else.
 - **Samsung Smart Monitors:** LogiSwitch connects only to the address in `screens.json`, over TLS on your local network, and sends only the `KEY_…` presses listed there. The monitor uses a self-signed certificate, so LogiSwitch saves its fingerprint when you pair and refuses to connect if it ever changes. The monitor's token and that fingerprint are kept in `~/Library/Application Support/LogiSwitch/samsung-<address>.json`, readable only by you. Anyone with the token on your network could press buttons on that monitor, nothing more.
+- **If the monitor's address changes**, LogiSwitch looks for it with a standard local discovery request (SSDP, multicast to `239.255.255.250:1900`). It reads each answering device's public info page (`http://<address>:8001/api/v2/`) and picks the one with the device ID saved at pairing. The pinned certificate is still checked at the new address, so a different device can't stand in for your monitor. The new address is saved in the same private file. Monitors paired before this version get their device ID saved on their next successful switch.
 - **Screen messages** between the Macs use the same signed, replay-protected broadcast as device messages: `LGSS2`, a random one-time ID, the monitor's vendor and model number, given or taken, the time and a signature. Someone on the same Wi-Fi can see that a monitor changed hands and which model it is.
 
 **The pairing key**

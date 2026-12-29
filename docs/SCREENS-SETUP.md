@@ -61,7 +61,7 @@ The file is `~/Library/Application Support/LogiSwitch/screens.json`. Rules:
                  "toThisMac":  ["KEY_SOURCE", "...", "KEY_ENTER"] } }
 ```
 
-- **`host`:** the same as in the other Mac's file. If it's not set up yet, find the address in the monitor's network settings or in your router. Reserve that address for the monitor in the router so it doesn't change.
+- **`host`:** the same as in the other Mac's file. If it's not set up yet, find the address in the monitor's network settings or in your router. If the address changes later, LogiSwitch finds the monitor again by its device ID (saved when pairing), so `host` doesn't need editing. Reserving the address in the router is optional, but makes switching faster after a change.
 - **The keys:** pressing **Source** on the remote opens an input panel with the **current input highlighted**. The keys go from there to the other input:
   - `toOtherMac`: from **this Mac's** input to the other Mac's input. For example, if the other Mac's input is the tile directly **above** this Mac's: `["KEY_SOURCE", "KEY_UP", "KEY_ENTER"]`.
   - `toThisMac`: the reverse, e.g. `["KEY_SOURCE", "KEY_DOWN", "KEY_ENTER"]`.
@@ -112,7 +112,7 @@ The user needs the monitor's remote in hand: **Allow** must be selected on the m
 ~/Applications/LogiSwitch.app/Contents/MacOS/LogiSwitch --pair-samsung <monitor's IP address>
 ```
 
-- **Expected:** `Paired. Saved to …/samsung-<address>.json`.
+- **Expected:** `Paired. Saved to …/samsung-<address>.json` and `If its address changes, LogiSwitch will find it again…`.
 - **"Pairing failed":** check the address and that the monitor is on, and that this Mac is on the same network. Then run it again and press Allow faster.
 - Each Mac pairs separately. Pairing one Mac doesn't pair the other.
 
@@ -166,6 +166,8 @@ tail -8 ~/Library/Logs/LogiSwitch.log
 | `input keys sent` | Samsung key presses sent |
 | `input keys failed` / `could not connect` | Samsung not reachable: wrong address, not paired, or Local Network not allowed |
 | `not paired, run LogiSwitch --pair-samsung …` | Do step 3 |
+| `not at …, looking for it on the network` then `found at …` | The monitor's address changed and it was found again. Nothing to do. |
+| `not found on the network` | The monitor is off, on another network, or blocks discovery. Check its address and pair again. |
 | `no DDC connection found` | DDC isn't available for this monitor on this Mac (for example over some HDMI adapters). Remove its `ddc` block and use the monitor's button. |
 | `kept on here, it's this Mac's only working screen` | Expected when it's the last screen |
 | `the other Mac took it` / `gave it back` | The other Mac's messages are arriving |

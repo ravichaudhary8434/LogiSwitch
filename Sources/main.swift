@@ -706,17 +706,100 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
     }
 
     // Pairing data: ~/Library/Application Support/LogiSwitch/samsung-<host>.json, private (0600).
-    static func credentialsFile(_ host: String) -> URL {
-        PairKey.directory.appendingPathComponent("samsung-\(host).json")
+    // <host> is the address in screens.json. If the monitor later gets a new address, it is
+    // found again by its device ID and the new address is kept here as "lastHost".
+    struct Credentials {
+        var token: String
+        var certificate: String   // SHA-256 of the monitor's TLS certificate
+        var deviceID: String?     // e.g. uuid:…, from the monitor's info page
+        var lastHost: String?     // where it was last reached, if not at the configured address
+
+        static func file(_ host: String) -> URL {
+            PairKey.directory.appendingPathComponent("samsung-\(host).json")
+        }
+
+        static func load(_ host: String) -> Credentials? {
+            guard let data = try? Data(contentsOf: file(host)),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+                  let token = object["token"], let cert = object["certificate"],
+                  (1...64).contains(token.count), token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+                  isLowerHex(Substring(cert), count: 64...64) else { return nil }
+            return Credentials(token: token, certificate: cert,
+                               deviceID: object["id"].flatMap { SamsungRemote.validDeviceID($0) ? $0 : nil },
+                               lastHost: object["lastHost"].flatMap { SamsungRemote.validHost($0) ? $0 : nil })
+        }
+
+        func save(_ host: String) -> Bool {
+            var object = ["token": token, "certificate": certificate]
+            if let id = deviceID { object["id"] = id }
+            if let last = lastHost, last != host { object["lastHost"] = last }
+            guard let data = try? JSONSerialization.data(withJSONObject: object) else { return false }
+            return PairKey.writePrivate(data, to: Credentials.file(host))
+        }
     }
 
-    static func loadCredentials(_ host: String) -> (token: String, certificate: String)? {
-        guard let data = try? Data(contentsOf: credentialsFile(host)),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: String],
-              let token = object["token"], let cert = object["certificate"],
-              (1...64).contains(token.count), token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
-              isLowerHex(Substring(cert), count: 64...64) else { return nil }
-        return (token, cert)
+    static func validDeviceID(_ s: String) -> Bool {
+        (8...64).contains(s.count) && s.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == ":" || $0 == "-"
+        }
+    }
+
+    /// The device ID a Samsung TV or monitor reports on its info page (http://<host>:8001/api/v2/).
+    static func deviceID(at host: String) -> String? {
+        guard validHost(host), let url = URL(string: "http://\(host):8001/api/v2/") else { return nil }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 2
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let done = DispatchSemaphore(value: 0)
+        var id: String?
+        session.dataTask(with: url) { data, _, _ in
+            if let data = data, data.count < 65_536,
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let value = object["id"] as? String ?? (object["device"] as? [String: Any])?["id"] as? String,
+               validDeviceID(value) { id = value }
+            done.signal()
+        }.resume()
+        _ = done.wait(timeout: .now() + 3)
+        return id
+    }
+
+    /// Finds the monitor with this device ID on the local network: asks who is there with an
+    /// SSDP search (UDP multicast to 239.255.255.250:1900), then checks each answer's info page.
+    static func find(deviceID: String) -> String? {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var wait = timeval(tv_sec: 0, tv_usec: 300_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+        var target = sockaddr_in()
+        target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        target.sin_family = sa_family_t(AF_INET)
+        target.sin_port = UInt16(1900).bigEndian
+        target.sin_addr.s_addr = inet_addr("239.255.255.250")
+        let search = Array(("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n" +
+                            "MX: 2\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n").utf8)
+        for _ in 0..<2 {  // UDP can drop packets
+            _ = withUnsafePointer(to: &target) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(fd, search, search.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        var hosts: [String] = []
+        let deadline = Date().addingTimeInterval(3)
+        var buffer = [UInt8](repeating: 0, count: 2048)
+        while Date() < deadline, hosts.count < 32 {
+            var from = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = withUnsafeMutablePointer(to: &from) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buffer, buffer.count, 0, $0, &length) }
+            }
+            guard n > 0 else { continue }
+            let host = String(cString: inet_ntoa(from.sin_addr))
+            if !hosts.contains(host) { hosts.append(host) }
+        }
+        return hosts.first { SamsungRemote.deviceID(at: $0) == deviceID }
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -775,18 +858,51 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
         return nil
     }
 
+    enum PressResult { case sent, notConnected, failed }
+
     /// Presses remote keys in order (blocking). Source opens a menu, so it gets a longer pause.
-    func press(_ keys: [String], token: String) -> Bool {
-        guard let link = open(token: token, timeout: 8) else { log("\(host): could not connect"); return false }
+    func press(_ keys: [String], token: String) -> PressResult {
+        guard let link = open(token: token, timeout: 5) else { log("\(host): could not connect"); return .notConnected }
         defer { link.socket.cancel(with: .normalClosure, reason: nil); link.session.finishTasksAndInvalidate() }
         for key in keys where SamsungRemote.validKey(key) {
             let message = #"{"method":"ms.remote.control","params":{"Cmd":"Click","DataOfCmd":"\#(key)","Option":"false","TypeOfRemote":"SendRemoteKey"}}"#
             let sent = DispatchSemaphore(value: 0)
             var error: Error?
             link.socket.send(.string(message)) { error = $0; sent.signal() }
-            if sent.wait(timeout: .now() + 3) == .timedOut || error != nil { log("\(host): sending \(key) failed"); return false }
+            if sent.wait(timeout: .now() + 3) == .timedOut || error != nil { log("\(host): sending \(key) failed"); return .failed }
             Thread.sleep(forTimeInterval: key == "KEY_SOURCE" ? 1.5 : 0.8)
         }
+        return .sent
+    }
+
+    /// Presses keys on the monitor paired as `configuredHost`, wherever it is now. If it can't be
+    /// reached where it was last seen, it is looked for by device ID (no key was pressed yet, so
+    /// trying again can't press anything twice). The pinned certificate is checked at every address.
+    static func press(_ keys: [String], configuredHost: String) -> Bool {
+        guard var credentials = Credentials.load(configuredHost) else {
+            log("\(configuredHost): not paired, run LogiSwitch --pair-samsung \(configuredHost)"); return false
+        }
+        let host = credentials.lastHost ?? configuredHost
+        let result = SamsungRemote(host: host, pinned: credentials.certificate).press(keys, token: credentials.token)
+        if result == .sent {
+            if credentials.deviceID == nil, let id = deviceID(at: host) {  // paired by an older version
+                credentials.deviceID = id
+                _ = credentials.save(configuredHost)
+            }
+            return true
+        }
+        guard result == .notConnected else { return false }
+        guard let id = credentials.deviceID else {
+            log("\(configuredHost): can't search for it, it was paired before LogiSwitch saved device IDs. Check its address or pair again")
+            return false
+        }
+        log("\(configuredHost): not at \(host), looking for it on the network")
+        guard let found = find(deviceID: id), found != host else { log("\(configuredHost): not found on the network"); return false }
+        log("\(configuredHost): found at \(found)")
+        guard SamsungRemote(host: found, pinned: credentials.certificate).press(keys, token: credentials.token) == .sent
+        else { return false }
+        credentials.lastHost = found == configuredHost ? nil : found
+        _ = credentials.save(configuredHost)
         return true
     }
 }
@@ -1001,11 +1117,7 @@ final class Screens {
         case .samsung(let host, let toOther, let toThis):
             work.async {
                 defer { finish() }
-                guard let credentials = SamsungRemote.loadCredentials(host) else {
-                    log("\(screen.name): not paired, run LogiSwitch --pair-samsung \(host)"); return
-                }
-                let ok = SamsungRemote(host: host, pinned: credentials.certificate)
-                    .press(toThisMac ? toThis : toOther, token: credentials.token)
+                let ok = SamsungRemote.press(toThisMac ? toThis : toOther, configuredHost: host)
                 log("\(screen.name): input keys \(ok ? "sent" : "failed")")
             }
         }
@@ -1062,12 +1174,15 @@ if let flag = arguments.firstIndex(of: "--pair-samsung") {
         logQueue.sync {}; exit(1)
     }
     link.socket.cancel(with: .normalClosure, reason: nil)
-    let data = try! JSONSerialization.data(withJSONObject: ["token": token, "certificate": cert])
+    // The device ID lets LogiSwitch find the monitor again if its address changes.
+    let id = SamsungRemote.deviceID(at: host)
     guard (1...64).contains(token.count), token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
-          PairKey.writePrivate(data, to: SamsungRemote.credentialsFile(host)) else {
+          SamsungRemote.Credentials(token: token, certificate: cert, deviceID: id, lastHost: nil).save(host) else {
         print("Paired, but could not save the pairing."); exit(1)
     }
-    print("Paired. Saved to \(SamsungRemote.credentialsFile(host).path) (readable only by you).")
+    print("Paired. Saved to \(SamsungRemote.Credentials.file(host).path) (readable only by you).")
+    print(id == nil ? "Couldn't read the monitor's device ID, so it can't be found again if its address changes."
+                    : "If its address changes, LogiSwitch will find it again on your network.")
     exit(0)
 }
 if arguments.contains("--screens-on") {
