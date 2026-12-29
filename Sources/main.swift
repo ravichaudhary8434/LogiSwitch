@@ -567,8 +567,10 @@ final class Link {
 // hand it over:
 //   give (this Mac has it): switch the monitor's input to the other Mac, turn the screen off
 //        here, and tell the other Mac to turn it on.
-//   take (this Mac turned it off): turn it on here and tell the other Mac, which switches
-//        the input over and turns it off there.
+//   take (this Mac turned it off): turn it on here, switch the monitor's input to this Mac,
+//        and tell the other Mac to turn it off there.
+// The Mac where the key is pressed always switches the input, so it works even if the other
+// Mac is off or asleep.
 // "Turning off" uses the same private macOS call as display utilities such as BetterDisplay
 // (CGSConfigureDisplayEnabled). It lasts until LogiSwitch turns it back on, until you log out,
 // or until you quit LogiSwitch. A Mac's last working screen is never turned off.
@@ -865,6 +867,7 @@ final class Screens {
     let configs: [ScreenConfig]
     var onAnnounce: ((String, Bool) -> Void)?  // screen key, true = the other Mac takes it
     private(set) var off: [String: CGDirectDisplayID]
+    private var keptOn = Set<String>()  // given away, but left on: it was this Mac's last screen
     private var busy = Set<String>()
     private let work = DispatchQueue(label: "local.logiswitch.screens")  // DDC and network I/O
 
@@ -877,7 +880,9 @@ final class Screens {
     }
 
     func state(_ screen: ScreenConfig) -> State {
-        if let id = Displays.find(vendor: screen.vendor, model: screen.model) { return .here(id) }
+        if let id = Displays.find(vendor: screen.vendor, model: screen.model) {
+            return keptOn.contains(screen.key) ? .away : .here(id)
+        }
         return off[screen.key] != nil ? .away : .missing
     }
 
@@ -894,11 +899,9 @@ final class Screens {
         case .away:
             turnOn(screen)
             busy.insert(screen.key)
-            if case .ddc = screen.input {  // idempotent, so also done here in case the other Mac is away
-                switchInput(screen, toThisMac: true, after: 1.5) { self.busy.remove(screen.key) }
-            } else {
-                busy.remove(screen.key)  // the other Mac switches the input (it knows where it starts)
-            }
+            // The Mac where the key was pressed always switches the input: it works even if the
+            // other Mac is off, asleep or out of date.
+            switchInput(screen, toThisMac: true, after: 1.5) { self.busy.remove(screen.key) }
             onAnnounce?(screen.key, false)
             return "\(screen.name) → this Mac"
         case .missing:
@@ -910,10 +913,13 @@ final class Screens {
     func otherMac(changed key: String, ours: Bool) {
         guard let screen = configs.first(where: { $0.key == key }) else { return }
         if ours {
-            if off[key] != nil { log("\(screen.name): the other Mac gave it back"); turnOn(screen) }
+            if off[key] != nil || keptOn.contains(key) { log("\(screen.name): the other Mac gave it back"); turnOn(screen) }
         } else if case .here(let id) = state(screen), !busy.contains(key) {
             log("\(screen.name): the other Mac took it")
-            handOver(screen, id)
+            // The other Mac switched the input. DDC is repeated (setting a value twice is harmless,
+            // and it helps if the other Mac couldn't reach the monitor); Samsung key presses are
+            // relative to the current input, so they must be sent exactly once.
+            if case .ddc = screen.input { handOver(screen, id) } else { turnOff(screen, id) }
         }
     }
 
@@ -946,6 +952,7 @@ final class Screens {
 
     private func turnOff(_ screen: ScreenConfig, _ id: CGDirectDisplayID) {
         guard Displays.active().count > 1 else {
+            keptOn.insert(screen.key)  // still counts as given away, so the next press takes it back
             log("\(screen.name): kept on here, it's this Mac's only working screen"); return
         }
         if Displays.setEnabled(id, false) {
@@ -958,6 +965,7 @@ final class Screens {
     }
 
     private func turnOn(_ screen: ScreenConfig) {
+        keptOn.remove(screen.key)
         guard let id = off[screen.key] else { return }
         if Displays.setEnabled(id, true) || Displays.find(vendor: screen.vendor, model: screen.model) != nil {
             off[screen.key] = nil
