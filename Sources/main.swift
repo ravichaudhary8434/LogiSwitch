@@ -609,8 +609,8 @@ enum Displays {
         return Array(ids[0..<Int(count)])
     }
 
-    static func find(vendor: Int, model: Int) -> CGDirectDisplayID? {
-        active().first { Int(CGDisplayVendorNumber($0)) == vendor && Int(CGDisplayModelNumber($0)) == model }
+    static func find(vendor: Int, models: [Int]) -> CGDirectDisplayID? {
+        active().first { Int(CGDisplayVendorNumber($0)) == vendor && models.contains(Int(CGDisplayModelNumber($0))) }
     }
 
     static func name(_ id: CGDirectDisplayID) -> String {
@@ -630,8 +630,8 @@ enum Displays {
 
 /// DDC/CI over the video cable, via the display's IOAVService (Apple silicon only).
 enum DDC {
-    /// The service of the external display whose EDID has this vendor and model number.
-    static func service(vendor: Int, model: Int) -> CFTypeRef? {
+    /// The service of the external display whose EDID has this vendor and one of these model numbers.
+    static func service(vendor: Int, models: [Int]) -> CFTypeRef? {
         guard let create = PrivateAPI.avCreate, let copyEDID = PrivateAPI.avCopyEDID else { return nil }
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &iterator) == KERN_SUCCESS
@@ -648,7 +648,7 @@ enum DDC {
             guard copyEDID(service, &edid) == kIOReturnSuccess, let data = edid?.takeRetainedValue() as Data?,
                   data.count >= 12 else { continue }
             let b = [UInt8](data)
-            if Int(b[8]) << 8 | Int(b[9]) == vendor, Int(b[10]) | Int(b[11]) << 8 == model { found = service }
+            if Int(b[8]) << 8 | Int(b[9]) == vendor, models.contains(Int(b[10]) | Int(b[11]) << 8) { found = service }
         }
         return found
     }
@@ -915,9 +915,13 @@ struct ScreenConfig {
     }
     let name: String
     let vendor: Int
-    let model: Int
+    /// Some monitors report a different model number on each input (e.g. HDMI and USB-C), so
+    /// one screen can list several. Both Macs must list the same ones.
+    let models: [Int]
     let input: Input
-    var key: String { String(format: "%04x%04x", vendor & 0xFFFF, model & 0xFFFF) }
+    /// Names the screen in messages between the Macs: vendor + lowest model number, so both
+    /// Macs use the same name whichever input they see.
+    var key: String { String(format: "%04x%04x", vendor & 0xFFFF, (models.min() ?? 0) & 0xFFFF) }
 
     static var file: URL { PairKey.directory.appendingPathComponent("screens.json") }
 
@@ -937,9 +941,13 @@ struct ScreenConfig {
         }
         var screens: [ScreenConfig] = []
         for (index, entry) in list.prefix(9).enumerated() {
-            guard let vendor = number(entry["vendor"]), let model = number(entry["model"]),
-                  (0...0xFFFF).contains(vendor), (0...0xFFFF).contains(model) else {
-                log("screens.json: screen \(index + 1) needs a vendor and model number, skipped"); continue
+            // "model": 57501, or a list when the monitor reports different ones per input.
+            let rawModels = entry["model"] as? [Any] ?? [entry["model"] as Any]
+            let models = rawModels.prefix(8).compactMap { number($0) }
+            guard let vendor = number(entry["vendor"]), (0...0xFFFF).contains(vendor),
+                  !models.isEmpty, models.count == rawModels.count,
+                  models.allSatisfy({ (0...0xFFFF).contains($0) }) else {
+                log("screens.json: screen \(index + 1) needs a vendor and model number(s), skipped"); continue
             }
             let name = String((entry["name"] as? String ?? "Screen \(index + 1)").prefix(40))
             var input = Input.manual
@@ -958,7 +966,7 @@ struct ScreenConfig {
                 }
                 input = .samsung(host: host, toOtherMac: toOther, toThisMac: toThis)
             }
-            screens.append(ScreenConfig(name: name, vendor: vendor, model: model, input: input))
+            screens.append(ScreenConfig(name: name, vendor: vendor, models: models, input: input))
         }
         return screens
     }
@@ -996,7 +1004,7 @@ final class Screens {
     }
 
     func state(_ screen: ScreenConfig) -> State {
-        if let id = Displays.find(vendor: screen.vendor, model: screen.model) {
+        if let id = Displays.find(vendor: screen.vendor, models: screen.models) {
             return keptOn.contains(screen.key) ? .away : .here(id)
         }
         return off[screen.key] != nil ? .away : .missing
@@ -1083,7 +1091,7 @@ final class Screens {
     private func turnOn(_ screen: ScreenConfig) {
         keptOn.remove(screen.key)
         guard let id = off[screen.key] else { return }
-        if Displays.setEnabled(id, true) || Displays.find(vendor: screen.vendor, model: screen.model) != nil {
+        if Displays.setEnabled(id, true) || Displays.find(vendor: screen.vendor, models: screen.models) != nil {
             off[screen.key] = nil
             ScreensOff.save(off)
             log("\(screen.name): turned on here")
@@ -1104,7 +1112,7 @@ final class Screens {
                 defer { finish() }
                 // After turning a screen on, its DDC link can take a moment to come back.
                 for attempt in 0..<5 {
-                    if let service = DDC.service(vendor: screen.vendor, model: screen.model) {
+                    if let service = DDC.service(vendor: screen.vendor, models: screen.models) {
                         if DDC.read(service, 0x60) == Int(target) { log("\(screen.name): input already set"); return }
                         let ok = DDC.write(service, 0x60, target)
                         log(String(format: "\(screen.name): input -> 0x%02x %@", target, ok ? "sent" : "failed"))
@@ -1153,12 +1161,14 @@ if arguments.contains("--list-screens") {
     for id in displays {
         let vendor = Int(CGDisplayVendorNumber(id)), model = Int(CGDisplayModelNumber(id))
         print("\(Displays.name(id))\n  \"vendor\": \(vendor), \"model\": \(model)")
-        if let service = DDC.service(vendor: vendor, model: model), let input = DDC.read(service, 0x60) {
+        if let service = DDC.service(vendor: vendor, models: [model]), let input = DDC.read(service, 0x60) {
             print(String(format: "  DDC works. Showing input 0x%02x now (this Mac's input, if it's showing this Mac).", input))
         } else {
             print("  No DDC reply: use \"samsungTV\" if it's a Samsung Smart Monitor, otherwise leave input switching out.")
         }
     }
+    print("\nSome monitors report a different model number on each input. If the other Mac shows a")
+    print("different number for the same monitor, list both on both Macs: \"model\": [57501, 57504].")
     print("\nConfig file: \(ScreenConfig.file.path)  (see README → Screens)")
     exit(0)
 }

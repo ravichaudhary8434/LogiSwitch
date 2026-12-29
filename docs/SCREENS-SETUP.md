@@ -39,7 +39,7 @@ For each monitor, write down its `vendor`, its `model`, and one of:
 The file is `~/Library/Application Support/LogiSwitch/screens.json`. Rules:
 
 - List the monitors in the **same order as on the other Mac**. The order sets the shortcuts: first monitor ⌥1, second ⌥2.
-- `vendor` and `model` come from step 1 and are the same on both Macs.
+- `vendor` and `model` come from step 1. **Compare them with the other Mac's file:** some monitors report a different model number on each input. If the model differs, write both numbers as a list on **both** Macs, for example `"model": [57501, 57504]`. The Macs name a monitor by its vendor and lowest model number in their messages, so if the lists differ they silently ignore each other's messages for that monitor.
 - `name` is just a label. Use the same names as the other Mac.
 
 ### 2a. A monitor where DDC works
@@ -101,7 +101,7 @@ chmod 600 ~/Library/Application\ Support/LogiSwitch/screens.json
 Check it's valid JSON:
 
 ```sh
-plutil -lint ~/Library/Application\ Support/LogiSwitch/screens.json
+python3 -I -m json.tool ~/Library/Application\ Support/LogiSwitch/screens.json > /dev/null && echo valid
 ```
 
 ## 3. Pair with each Samsung Smart Monitor (skip if none)
@@ -171,6 +171,7 @@ tail -8 ~/Library/Logs/LogiSwitch.log
 | `no DDC connection found` | DDC isn't available for this monitor on this Mac (for example over some HDMI adapters). Remove its `ddc` block and use the monitor's button. |
 | `kept on here, it's this Mac's only working screen` | Expected when it's the last screen |
 | `the other Mac took it` / `gave it back` | The other Mac's messages are arriving |
+| `announced screen 4c2de09d …` on one Mac, but the other Mac's own lines for that monitor show a different 8-digit label | The monitor reports different model numbers on each input. List both in `model` on both Macs (step 2). |
 | `announced screen … given` with nothing on the other Mac | The Macs can't reach each other: same network? Local Network allowed on both? Same pairing key? |
 
 If a Samsung opens the wrong thing, a menu was probably open or the monitor had been switched with its own buttons. Close it with the remote, choose the right input, and continue.

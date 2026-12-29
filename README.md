@@ -157,7 +157,7 @@ How the monitor's **input** gets switched depends on the monitor:
    }
    ```
 
-   - `vendor` / `model`: from `--list-screens`.
+   - `vendor` / `model`: from `--list-screens`. Some monitors report a **different model number on each input** (for example one over HDMI and another over USB-C). Run `--list-screens` on both Macs. If the numbers differ, list both, in the same way on both Macs: `"model": [57501, 57504]`. Otherwise the Macs won't recognize each other's messages about that monitor.
    - `ddc`: the monitor's input codes for this Mac and the other Mac. `--list-screens` shows the current one. Common codes are `0x0f` DisplayPort, `0x11` HDMI 1, `0x12` HDMI 2, `0x1b` USB-C, but makers vary (some Lenovo monitors use `0x31` for USB-C). On the other Mac the two codes are swapped.
    - `samsungTV`: the monitor's IP address and the remote keys that switch it. Press **Source** on its remote to see its input panel. The current input starts highlighted, so the keys are relative to it: on the other Mac, `toOtherMac` and `toThisMac` are swapped. If the monitor's address changes later, LogiSwitch finds it again by itself (see below). A fixed address in your router still makes it faster.
    - Leave both out for a monitor whose input you'll switch by hand.
