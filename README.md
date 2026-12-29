@@ -76,7 +76,7 @@ You need:
    ./install.sh
    ```
 
-2. At the end it prints a **pairing key**, a line like `New pairing key: 3f9c…`. **Copy it somewhere safe.** You need it for the second Mac. Treat it like a password.
+2. At the end it prints a **pairing key**, a line like `New pairing key: 3f9c…`. You need it for the second Mac. Treat it like a password. It's also saved in your Keychain as "LogiSwitch pairing key".
 3. macOS shows **"LogiSwitch needs Input Monitoring"**. Click **Open Settings** and switch **LogiSwitch** on.
 4. Start it again:
 
@@ -114,14 +114,18 @@ You should now see **⇄** in the menu bar. LogiSwitch starts by itself when you
 
 Your devices' own buttons still work normally. LogiSwitch only adds to them.
 
+**Updating:** in the LogiSwitch folder, run `git pull && ./install.sh` on each Mac. It always rebuilds from source. Afterwards, allow Input Monitoring again (see Troubleshooting).
+
 ## 6. Troubleshooting
 
 | Problem | Fix |
 |---|---|
-| "LogiSwitch needs Input Monitoring" keeps appearing | System Settings → Privacy & Security → Input Monitoring: select LogiSwitch, remove it with **−**, then run `open ~/Applications/LogiSwitch.app` and allow it again. This is needed after every rebuild or update. |
+| "LogiSwitch needs Input Monitoring" keeps appearing | System Settings → Privacy & Security → Input Monitoring: select LogiSwitch, remove it with **−**, then run `open ~/Applications/LogiSwitch.app` and allow it again. This is needed after every update, because each build counts as a new app to macOS. |
 | ⌥ + ` does nothing | Check that ⇄ is in the menu bar. If not, run `open ~/Applications/LogiSwitch.app`. Another app may already use ⌥ + `. |
 | The mouse doesn't follow the keyboard | LogiSwitch must be running on **both** Macs, they must be on the **same network**, and both need **Local Network** allowed (System Settings → Privacy & Security → Local Network). Guest/office Wi-Fi and some VPNs block this. The shortcut still works. |
 | Log says "wrong pairing key" | The Macs have different keys. Run `./install.sh --join` on the second Mac again with the first Mac's key. |
+| Log says "the Macs' clocks differ" | Turn on **Set time and date automatically** in System Settings → General → Date & Time on both Macs. |
+| macOS asks if LogiSwitch may use its Keychain item | That's normal after an update. Click **Always Allow**. |
 | Log says "no CHANGE_HOST support" | That device can't be switched by software. |
 | A device went to the wrong Mac | Check both devices use the same channel numbers for the same Mac (see step 2). |
 
@@ -129,17 +133,30 @@ Log file: `~/Library/Logs/LogiSwitch.log`
 
 ## 7. Security and privacy
 
-LogiSwitch was written to need as little access as possible. In plain terms:
+LogiSwitch was written to need as little access as possible. Here is exactly what it does, including the limits.
 
-- **Input Monitoring:** macOS requires this permission for *any* app that talks to a mouse or keyboard. LogiSwitch opens each device **only for the fraction of a second a switch takes**, then closes it. While it's open, everything except Logitech's control replies (HID++ report ID `0x11`) is **dropped unread**. Key presses and mouse movement are never stored, logged or sent anywhere.
-- **What it sends to the devices:** only two kinds of command: "which channel are you on?" and "switch to channel N". N is always one of your two configured channels.
-- **Network:** **local network only**. When a device connects, the Mac broadcasts one tiny message on the LAN: `which device` + `time` + a signature. No keystrokes, no personal data, nothing goes to the internet.
-- **Signed messages:** every message is signed with your **pairing key** (128-bit random, HMAC-SHA256, checked in constant time). Unsigned or wrongly signed messages are ignored. Messages older than 30 seconds, or seen before, are rejected, so recorded messages can't be replayed.
+**Your input**
+- **Input Monitoring** is required by macOS for *any* app that talks to a mouse or keyboard, and the permission itself would allow much more than LogiSwitch does. You're trusting the code here, not macOS, which is why it's one short file you can read.
+- LogiSwitch opens a device **only while a switch runs** (normally well under a second, up to about 2 seconds if a device doesn't answer), then closes it. While it's open, macOS hands every report from the device to the app. Everything except Logitech's control replies (HID++ report ID `0x11`) is **dropped unread**, so key presses and mouse movement are never stored, logged or sent anywhere.
+- **Commands sent to the devices:** three kinds only. "Do you support channel switching?", "which channel are you on?" and "switch to channel N". N is always one of your two configured channels, and only if the device has that channel.
+
+**The network**
+- **No internet.** Messages go out as broadcasts on the networks your Mac is connected to, and are accepted **only from senders on those same local networks**. Anything else is dropped before it is even checked.
+- **What's sent:** when a device connects, the Mac broadcasts one short message (three copies, in case one is lost): `LGSW2`, a random one-time ID, the device's product number (for example `45110` for the M350s mouse), the time, and a signature. No keystrokes, names or personal data.
+- **What others on the same Wi-Fi can see:** that a LogiSwitch message was sent, which Logitech model connected, and when (roughly when you're at your desk). The one-time ID changes with every message, so it can't be used to follow your laptop from one network to another. Messages are sent on whatever network you're on, including public Wi-Fi. Turn off **Keep Mouse + Keyboard Together** if you'd rather not broadcast there.
+- **Signed messages:** each message is signed with your **pairing key** (128-bit random, HMAC-SHA256, checked in constant time). Messages without a valid signature are ignored.
+- **No replays:** a message is accepted only if it's within 30 seconds of this Mac's clock, hasn't been seen before, and is **newer than the newest message ever accepted**. That last value is saved to disk, so a recorded message can't be replayed even after a restart.
+- **Flood protection:** at most 50 packets a second are looked at, and warnings are logged at most once a minute. The log is capped at 512 KB, so junk traffic can't fill your disk.
 - **Worst case if someone on your network had your key:** they could make your mouse and keyboard switch to your other Mac. That's annoying, but they **cannot** type, move the pointer or read anything.
-- **Visible on your network:** other devices on the same Wi-Fi can see that a LogiSwitch message was sent and which device type connected (for example "product 0xB036"), but not its content.
-- **Pairing key storage:** `~/Library/Preferences/local.logiswitch.plist`, readable only by your user. To make a new key, delete it (`defaults delete local.logiswitch pairKey`), then run `./install.sh` on one Mac and `./install.sh --join` on the other.
-- **No third-party code:** only Apple's system frameworks. No dependencies, no downloads at runtime, no updates phoning home.
-- **Gatekeeper is left on:** the installer builds the app on your Mac and does not bypass macOS's security checks.
+
+**The pairing key**
+- Stored in your **login Keychain** as "LogiSwitch pairing key", not in a plain file. `install.sh --join` passes it to the app through a pipe. It never appears on a command line, on screen or in shell history.
+- After an update (a rebuild), macOS may ask whether LogiSwitch may use its Keychain item. Click **Always Allow**.
+- To make a new key, delete the Keychain item ("LogiSwitch pairing key", in Keychain Access), then run `./install.sh` on one Mac and `./install.sh --join` on the other.
+
+**The code**
+- **No third-party code:** only Apple's system frameworks. No dependencies, no downloads at runtime, no update checks.
+- **You build it yourself:** `install.sh` always builds from the source you cloned and doesn't disable any macOS protections. A locally built app isn't checked by Gatekeeper, so the trust comes from the source being short and readable, not from a signature.
 
 Found a security problem? Please open an issue (or a private security advisory on GitHub) instead of posting details publicly.
 
@@ -158,24 +175,24 @@ Restart the app after changing settings: **⇄ → Quit LogiSwitch**, then `open
 ```sh
 cd LogiSwitch
 ./uninstall.sh
-defaults delete local.logiswitch   # removes settings and the pairing key
 ```
 
-Then remove LogiSwitch from System Settings → Privacy & Security → **Input Monitoring** and **Local Network**.
+This removes the app, the login item, the pairing key, settings and logs. Then remove LogiSwitch from System Settings → Privacy & Security → **Input Monitoring** and **Local Network**.
 
 ## 10. How it works
 
 - Logitech devices understand a control protocol called **HID++ 2.0**. One of its features, `CHANGE_HOST` (`0x1814`), does exactly what the channel button does. LogiSwitch sends that command over the existing Bluetooth connection.
 - The keyboard's Easy-Switch keys are handled inside the keyboard's firmware and can't be intercepted by software. So for the automatic follow, LogiSwitch watches for a device **connecting**: when your keyboard arrives on Mac B, Mac B tells Mac A, and Mac A sends the mouse over.
 - Disconnects are deliberately **not** used as a signal, because keyboards also disconnect when they go to sleep. That would make your mouse jump around.
+- Only one switch runs at a time. A second press, or a message arriving in the middle of a switch, is ignored, so devices can't bounce back or end up split.
 
 Project layout:
 
 ```
 Sources/main.swift   the whole app
 build.sh             builds build/LogiSwitch.app
-install.sh           installs to ~/Applications and starts it at login
-uninstall.sh         removes it
+install.sh           builds, installs to ~/Applications, stores the pairing key, starts at login
+uninstall.sh         removes the app, login item, pairing key, settings and logs
 ```
 
 **Known limitations:** USB receivers aren't supported. If a device wakes from sleep on one Mac while the other device is on the other Mac, the other device is brought over too (that's how the follow works).

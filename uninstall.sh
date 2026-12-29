@@ -1,8 +1,12 @@
 #!/bin/zsh
-# Removes LogiSwitch from this Mac.
+# Removes LogiSwitch from this Mac: app, login item, pairing key, settings and logs.
 PLIST=~/Library/LaunchAgents/local.logiswitch.plist
 launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null
 rm -f "$PLIST"
 pkill -x LogiSwitch 2>/dev/null
 rm -rf ~/Applications/LogiSwitch.app
-echo "LogiSwitch removed. Also turn it off/remove it in Privacy & Security → Input Monitoring."
+security delete-generic-password -s local.logiswitch -a pairKey >/dev/null 2>&1
+defaults delete local.logiswitch 2>/dev/null
+rm -f ~/Library/Logs/LogiSwitch.log ~/Library/Logs/LogiSwitch.log.old
+echo "LogiSwitch removed (app, login item, pairing key, settings, logs)."
+echo "Also remove it from System Settings → Privacy & Security → Input Monitoring and Local Network."
