@@ -76,7 +76,7 @@ You need:
    ./install.sh
    ```
 
-   The first time, it creates a **code-signing certificate** for LogiSwitch on your Mac and asks you to **choose a password** for it (you type it three times during setup). Pick something you'll remember. You'll type it again on each update. This is what lets macOS remember LogiSwitch's permission across updates. See [Security and privacy](#7-security-and-privacy).
+   The first time, it creates a **code-signing certificate** for LogiSwitch on your Mac and asks you to **choose a password** for it (you type it twice: once, then again to confirm). Pick something you'll remember. You'll type it again on each update. This is what lets macOS remember LogiSwitch's permission across updates. See [Security and privacy](#7-security-and-privacy).
 
 2. At the end it prints a **pairing key**, a line like `New pairing key: 3f9c…`. You need it for the second Mac. Treat it like a password. It's also saved in your Keychain as "LogiSwitch pairing key".
 3. macOS shows **"LogiSwitch needs Input Monitoring"**. Click **Open Settings** and switch **LogiSwitch** on.

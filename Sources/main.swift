@@ -144,7 +144,7 @@ let reportCallback: IOHIDReportCallback = { _, _, sender, _, reportID, report, l
 
 final class Switcher {
     let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-    let startedAt = Date()
+    var readyAt = Date.distantFuture  // set when startup has finished (see AppDelegate)
     var onArrival: ((Int) -> Void)?   // product ID of a Logitech device that just connected here
     private var busy = false          // one switch at a time (the run loop is pumped while waiting)
 
@@ -194,8 +194,9 @@ final class Switcher {
     }
 
     private func deviceArrived(_ device: IOHIDDevice) {
-        // Devices already connected at launch are reported too; only real arrivals count.
-        guard Date().timeIntervalSince(startedAt) > 3, supportsHIDPP(device) else { return }
+        // Devices already connected at launch are reported too, possibly late (startup can wait
+        // on a Keychain prompt). Only devices that connect after startup count as arrivals.
+        guard Date() >= readyAt, supportsHIDPP(device) else { return }
         log("\(name(device)) connected to this Mac")
         let pid = productID(device)
         DispatchQueue.main.async { self.onArrival?(pid) }
@@ -553,6 +554,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         setUpMenu()
         registerHotKey()
+        // Devices already connected are reported once the run loop starts; ignore those.
+        switcher.readyAt = Date().addingTimeInterval(3)
     }
 
     func setUpMenu() {

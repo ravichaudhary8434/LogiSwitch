@@ -17,10 +17,19 @@ SIGN_KC=~/Library/Keychains/logiswitch-signing.keychain-db
 SIGN_ID="LogiSwitch Local Signing"
 OPENSSL=/usr/bin/openssl   # macOS's own LibreSSL: its .p12 format is what `security import` reads
 
+# Quote a value for `security -i`, which reads commands (and so passwords) from stdin,
+# keeping them off every process's command line.
+esc() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; print -r -- "\"$s\""; }
+
 create_signing_identity() {
   echo
   echo "One-time setup: creating a code-signing certificate for LogiSwitch on this Mac."
   echo "Choose a password to protect it. You'll type it again whenever you update LogiSwitch."
+  local pw pw2
+  read -rs "pw?New signing password: "; echo
+  read -rs "pw2?Type it again: "; echo
+  if [[ -z $pw || $pw != "$pw2" ]]; then echo "The passwords were empty or didn't match." >&2; exit 1; fi
+  unset pw2
   local tmp; tmp=$(mktemp -d)
   trap "rm -rf '$tmp'" EXIT
   local p12pass; p12pass=$($OPENSSL rand -hex 16)   # protects only the temporary .p12 file
@@ -32,12 +41,19 @@ create_signing_identity() {
     -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null
   $OPENSSL pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$SIGN_ID" \
     -out "$tmp/id.p12" -passout "pass:$p12pass"
-  security create-keychain "$SIGN_KC"                     # asks for the new password twice
-  security set-keychain-settings -l -u -t 300 "$SIGN_KC"  # lock on sleep and after 5 minutes
-  security import "$tmp/id.p12" -k "$SIGN_KC" -P "$p12pass" -T /usr/bin/codesign >/dev/null
-  echo "Enter the same password once more, to let codesign use the certificate:"
-  security set-key-partition-list -S apple-tool:,apple:,codesign: -s "$SIGN_KC" >/dev/null
+  # create the keychain, lock it on sleep and after 5 minutes, import the certificate, and
+  # let codesign use it without a further prompt
+  { print -r -- "create-keychain -p $(esc "$pw") $(esc "$SIGN_KC")"
+    print -r -- "set-keychain-settings -l -u -t 300 $(esc "$SIGN_KC")"
+    print -r -- "import $(esc "$tmp/id.p12") -k $(esc "$SIGN_KC") -P $(esc "$p12pass") -T /usr/bin/codesign"
+    print -r -- "set-key-partition-list -S apple-tool:,apple:,codesign: -s -k $(esc "$pw") $(esc "$SIGN_KC")"
+  } | security -i >/dev/null
+  unset pw
   rm -rf "$tmp"
+  if ! security find-certificate -c "$SIGN_ID" "$SIGN_KC" >/dev/null 2>&1; then
+    echo "Could not set up the signing certificate." >&2
+    security delete-keychain "$SIGN_KC" 2>/dev/null; exit 1
+  fi
   trap - EXIT
   touch build/.new-signing-identity   # tells install.sh to clear the old permission once
 }
