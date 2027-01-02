@@ -708,6 +708,8 @@ func localSubnets() -> [(network: UInt32, mask: UInt32)] {
 final class SamsungRemote: NSObject, URLSessionDelegate {
     let host: String
     var searching = false                  // trying a device found by search: a wrong certificate is expected
+    /// A token the monitor sent that differs from the one used (it issues a new one after Allow).
+    private(set) var newToken: String?
     private let pinned: String?           // SHA-256 of the monitor's certificate, from pairing
     private(set) var certificate: String?  // fingerprint seen on this connection
 
@@ -922,6 +924,8 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
     /// Presses remote keys in order (blocking). Source opens a menu, so it gets a longer pause.
     func press(_ keys: [String], token: String, connectTimeout: TimeInterval = 5) -> PressResult {
         guard let link = open(token: token, timeout: connectTimeout) else { log("\(host): could not connect"); return .notConnected }
+        if let sent = link.token, sent != token, (1...64).contains(sent.count),
+           sent.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) { newToken = sent }
         defer { link.socket.cancel(with: .normalClosure, reason: nil); link.session.finishTasksAndInvalidate() }
         for key in keys where SamsungRemote.validKey(key) {
             let message = #"{"method":"ms.remote.control","params":{"Cmd":"Click","DataOfCmd":"\#(key)","Option":"false","TypeOfRemote":"SendRemoteKey"}}"#
@@ -937,13 +941,24 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
     /// Presses keys on the monitor paired as `configuredHost`, wherever it is now. If it can't be
     /// reached where it was last seen, it is looked for by device ID (no key was pressed yet, so
     /// trying again can't press anything twice). The pinned certificate is checked at every address.
+    /// The monitor may stop accepting a saved token (after a reset or update, or when its device
+    /// list changes) and then asks for Allow on every connection, sending a new token each time.
+    /// Saving that token means it asks once, not every time.
+    private static func keepNewToken(_ remote: SamsungRemote, _ credentials: inout Credentials, _ configuredHost: String) {
+        guard let token = remote.newToken else { return }
+        credentials.token = token
+        if credentials.save(configuredHost) { log("\(configuredHost): the monitor gave a new token, saved it") }
+    }
+
     static func press(_ keys: [String], configuredHost: String) -> Bool {
         guard var credentials = Credentials.load(configuredHost) else {
             log("\(configuredHost): not paired, run LogiSwitch --pair-samsung \(configuredHost)"); return false
         }
         let host = credentials.lastHost ?? configuredHost
-        let result = SamsungRemote(host: host, pinned: credentials.certificate).press(keys, token: credentials.token)
+        let first = SamsungRemote(host: host, pinned: credentials.certificate)
+        let result = first.press(keys, token: credentials.token)
         if result == .sent {
+            keepNewToken(first, &credentials, configuredHost)
             if credentials.deviceID == nil, let id = deviceID(at: host) {  // paired by an older version
                 credentials.deviceID = id
                 _ = credentials.save(configuredHost)
@@ -965,6 +980,7 @@ final class SamsungRemote: NSObject, URLSessionDelegate {
             switch remote.press(keys, token: credentials.token, connectTimeout: 3) {
             case .sent:
                 log("\(configuredHost): found at \(found)")
+                keepNewToken(remote, &credentials, configuredHost)
                 credentials.lastHost = found == configuredHost ? nil : found
                 _ = credentials.save(configuredHost)
                 return true
